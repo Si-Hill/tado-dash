@@ -107,7 +107,6 @@ async def test_add_room_keeps_the_other_options(hass: HomeAssistant) -> None:
             "climate": "climate.sonoff_spare",
             "temp_sensor": "sensor.spare_temp",
             "temp_override": True,
-            "humidity_sensor": "",
         },
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
@@ -116,8 +115,13 @@ async def test_add_room_keeps_the_other_options(hass: HomeAssistant) -> None:
     assert room["name"] == "Spare room"
     assert room["climate"] == "climate.sonoff_spare"
     assert room["temp_override"] is True
-    assert "humidity_sensor" not in room  # an empty field is not stored
     assert room["id"]
+
+
+async def test_empty_fields_are_not_stored() -> None:
+    room = clean_room({"name": "Study", "climate": "climate.study", "humidity_sensor": "", "area": None}, "x")
+    assert "humidity_sensor" not in room
+    assert "area" not in room
 
 
 async def test_sensor_override_needs_a_sensor() -> None:
