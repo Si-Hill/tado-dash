@@ -230,7 +230,7 @@ async def test_ws_map_returns_the_custom_rooms(hass: HomeAssistant) -> None:
             sent["result"] = result
 
     ws_map(hass, Conn(), {"id": 1, "type": "tado_dash/map"})
-    assert sent["result"]["custom_rooms"] == [room]
+    assert sent["result"]["custom_rooms"] == [{**room, "schedule_entities": {}}]  # none found: the valve is not in the registry
 
 
 async def test_demand_estimate_is_stored_only_when_on() -> None:
