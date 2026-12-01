@@ -25,6 +25,7 @@ const SELF = document.currentScript?.src || "";
 const BASE = SELF ? SELF.replace(/[^/?]*(\?.*)?$/, "") : window.TADO_DASH_BASE || "/tado_dash/";
 const VERSION_Q = SELF.includes("?") ? SELF.slice(SELF.indexOf("?")) : "";
 const LOADED_VERSION = new URLSearchParams(VERSION_Q).get("v") || window.TADO_DASH_VERSION || ""; // the Tado Dash version this page loaded (the dev harness sets the global)
+const DEMAND_BAND = 2; // degrees below target at which an estimated valve demand reaches 100%
 const OPT_MS = 90000; // how long to show a requested change while waiting for Tado CE to confirm it
 const TABS = ["rooms", "trvs", "ac", "analytics", "schedules", "confidence", "system"];
 const TAB_NAMES = { rooms: "Rooms", trvs: "TRV's", ac: "AC", analytics: "Analytics", schedules: "Schedules", confidence: "Confidence", system: "System" };
@@ -853,7 +854,7 @@ class TadoDashPanel extends HTMLElement {
       const ext = this._st(z.entities.climate || z.entities.ac_climate)?.attributes?.external_temp_sensor;
       if (ext) ids.push(ext);
     }
-    for (const r of this._map?.custom_rooms || []) ids.push(r.climate, r.temp_sensor, r.humidity_sensor, r.window_sensor, r.battery_sensor, r.valve_sensor, r.offset_sensor);
+    for (const r of this._map?.custom_rooms || []) ids.push(r.climate, r.temp_sensor, r.humidity_sensor, r.window_sensor, r.battery_sensor, r.valve_sensor, r.offset_sensor, ...Object.values(r.schedule_entities || {}));
     ids.push(...Object.values(this._home.hub));
     for (const d of Object.values(this._home.devices || {})) ids.push(...Object.values(d.entities));
     return ids;
@@ -901,6 +902,7 @@ class TadoDashPanel extends HTMLElement {
     const zones = this._zones;
     const ids = [...zones, ...this._customZones].flatMap((z) => [z.ents.temp, z.ents.target]);
     this._spark = await this._history(ids, SPARK_HOURS);
+    Object.assign(this._spark, await this._customHistory(SPARK_HOURS));
     this._render();
   }
 
@@ -982,17 +984,170 @@ class TadoDashPanel extends HTMLElement {
     else if (heating) { status = "heating"; label = "Heating"; }
     const reg = this._hass.entities?.[r.climate], area = r.area || reg?.area_id || this._hass.devices?.[reg?.device_id]?.area_id || null;
     const batt = r.battery_sensor ? this._st(r.battery_sensor) : null;
+    // A valve that does not say how far open it is (a Sonoff with smart temperature control): guess its demand from how far
+    // the room is below its target, full open at DEMAND_BAND degrees or more, and closed when it is not calling for heat.
+    let valve = r.valve_sensor ? this._n(r.valve_sensor) : null, valveEst = false;
+    if (valve == null && r.demand_estimate && !unavailable) {
+      valveEst = true;
+      const callsForHeat = a.hvac_action ? heating : !off;
+      valve = !off && callsForHeat && target != null && temp != null ? Math.round(Math.max(0, Math.min(1, (target - temp) / DEMAND_BAND)) * 100) : 0;
+    }
     return {
       id, custom: true, name: r.name || a.friendly_name || r.climate, main: r.climate, mainState: main, attrs: a, type: "heating",
       temp, ownTemp: own, extTemp: ext, usingExt: !!r.temp_override && ext != null, target, shownTarget: pend ? pend.t : target,
       humidity: r.humidity_sensor ? this._n(r.humidity_sensor) : num(a.current_humidity), off, unavailable, window, heating, status, label,
       step: num(a.target_temp_step) || 0.5, min: num(a.min_temp) ?? 5, max: num(a.max_temp) ?? 30,
       offset: r.offset_sensor ? this._n(r.offset_sensor) : null, hasOffset: !!r.offset_sensor,
-      valve: r.valve_sensor ? this._n(r.valve_sensor) : null, power: r.valve_sensor ? this._n(r.valve_sensor) : null,
+      valve, power: valve, valveEst, scheduleEnts: r.schedule_entities || {},
       battery: batt && !["unknown", "unavailable"].includes(batt.state) ? batt.state : null,
       modes: a.hvac_modes || [], ents: { temp: r.temp_sensor || null, target: null, humidity: r.humidity_sensor || null },
       area, floorId: this._map?.areas?.[area]?.floor_id || null,
     };
+  }
+
+  // The page for a room Tado CE does not run: its figures, the valve's modes and presets, a day's chart, and the entities behind it.
+  _viewCustomRoom(z) {
+    const r = (this._map?.custom_rooms || []).find((x) => `c_${x.id}` === z.id) || {};
+    const t = (z.usingExt && this._spark?.[z.ents.temp]) || this._spark?.[`${z.id}:t`] || [], g = this._spark?.[`${z.id}:g`] || [];
+    const rate = trendPerHour(t, z.temp);
+    const dir = rate == null ? null : rate >= 0.05 ? "up" : rate <= -0.05 ? "down" : "flat";
+    const sign = (v) => (v == null ? "–" : `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}`);
+    const bn = z.battery != null && /^\d+(\.\d+)?$/.test(z.battery) ? num(z.battery) : null;
+    const tiles = [
+      z.humidity != null ? statTile("water-percent", "Humidity", `${f0(z.humidity)}%`, z.humidity > HUM_HIGH ? "var(--humhi)" : "") : "",
+      dir ? statTile(`trend-${dir}`, "Change", `${dir === "flat" ? "0.0" : Math.abs(rate).toFixed(1)}°/h`, dir === "up" ? "var(--ok)" : dir === "down" ? "var(--bad)" : "") : "",
+      z.extTemp != null ? statTile("thermometer", z.usingExt ? "Room sensor" : "Sensor", `${f1(z.extTemp)} °C`, "", z.usingExt ? "Used as the room temperature" : "Not used as the room temperature") : "",
+      z.ownTemp != null && z.usingExt ? statTile("radiator", "Valve reads", `${f1(z.ownTemp)} °C`, "", "The valve's own temperature reading") : "",
+      z.valve != null ? statTile("radiator", z.valveEst ? "Demand" : "Valve", `${z.valveEst ? "~" : ""}${f0(z.valve)}%`, z.valve > 0 ? "var(--heat)" : "", z.valveEst ? "Estimated from the target and room temperature" : "How far open the valve is") : "",
+      z.hasOffset ? statTile("thermometer", "Offset", `${sign(z.offset)} °C`) : "",
+      r.window_sensor ? statTile("window-open", "Window", z.window ? "Open" : "Closed", z.window ? "var(--cold)" : "") : "",
+      z.battery != null ? statTile(bn != null && bn <= 20 ? "battery-alert" : "battery", "Battery", bn != null ? `${f0(bn)}%` : z.battery, bn != null && bn <= 20 ? "var(--bad)" : "") : "",
+    ].join("");
+    const hero = `<div class="card hero">
+      <div class="row top"><span></span><span class="pill ${z.status}">${pillIcon(z.status)}${esc(z.label)}</span></div>
+      <div class="row mid">
+        <div class="bigtemp">${f1(z.temp)}<small>°C</small></div>
+        <div class="tgt big"><span>Target</span><b>${z.shownTarget != null ? f1(z.shownTarget) + " °C" : "–"}</b></div>
+      </div>
+      ${t.length ? sparkline(t, g, z.heating) : ""}
+      ${tiles ? `<div class="stats ftiles">${tiles}</div>` : ""}
+      <div class="seg icons" role="group">
+        <button class="${!z.off ? "on" : ""}" title="On" data-a="cmode" data-z="${z.id}" data-v="on">${icon("fire")}<span class="lb">On</span></button>
+        <button class="off ${z.off ? "on" : ""}" title="Off" data-a="cmode" data-z="${z.id}" data-v="off">${icon("power")}<span class="lb">Off</span></button>
+      </div>
+      <div class="seg stepbar" role="group">
+        <button title="Lower target" data-a="step" data-z="${z.id}" data-v="-1">${icon("minus")}</button>
+        <button title="Raise target" data-a="step" data-z="${z.id}" data-v="1">${icon("plus")}</button></div>
+    </div>`;
+    // The modes and presets this valve offers, whatever they are called.
+    const lbl = (v) => String(v).replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+    const modeIcon = { off: "power", heat: "fire", auto: "calendar-clock", cool: "snowflake" };
+    const modes = z.modes.length ? `<span class="lbl">Mode</span><div class="seg hold" role="group">${z.modes.map((m) =>
+      `<button class="${z.mainState?.state === m ? "on" : ""}" data-a="cmodeset" data-z="${z.id}" data-v="${esc(m)}">${modeIcon[m] ? icon(modeIcon[m]) : ""}${esc(lbl(m))}</button>`).join("")}</div>` : "";
+    const presets = z.attrs.preset_modes?.length ? `<span class="lbl">Preset</span><div class="seg hold" role="group">${z.attrs.preset_modes.map((m) =>
+      `<button class="${z.attrs.preset_mode === m ? "on" : ""}" data-a="cpreset" data-z="${z.id}" data-v="${esc(m)}">${esc(lbl(m))}</button>`).join("")}</div>` : "";
+    const controls = modes || presets ? `<div class="card"><h3>Room controls</h3><div class="ctlstack">${modes}${presets}</div></div>` : "";
+    const chart = `<div class="card"><div class="cardhead"><h3>Last 24 hours</h3><button class="link" data-a="more-info" data-e="${esc(z.main)}">Full history</button></div>
+      <div class="chart" id="room-chart">${t.length ? "" : `<p class="hint">No history yet.</p>`}</div></div>`;
+    const ent = (key, label, ic) => {
+      const id = r[key], st = id ? this._st(id) : null;
+      if (!id) return "";
+      const v = st ? `${st.state}${st.attributes?.unit_of_measurement ? " " + st.attributes.unit_of_measurement : ""}` : "unavailable";
+      return `<div class="line" data-a="more-info" data-e="${esc(id)}" title="Show history"><span class="ic">${icon(ic)}</span><div class="tx"><b>${label}</b><small>${esc(id)}</small></div><span class="val">${esc(v)}</span></div>`;
+    };
+    const rows = ent("climate", "Valve or thermostat", "radiator") + ent("temp_sensor", "External temperature sensor", "thermometer") + ent("humidity_sensor", "Humidity sensor", "water-percent")
+      + ent("window_sensor", "Window or door sensor", "window-open") + ent("battery_sensor", "Battery sensor", "battery") + ent("valve_sensor", "Valve position", "radiator") + ent("offset_sensor", "Temperature offset", "thermometer");
+    const devs = `<div class="card"><div class="cardhead"><h3>Devices</h3><button class="link" data-a="addroom">Change in Home Assistant</button></div>${rows}</div>`;
+    if (t.length) setTimeout(() => this._fillCustomChart(z, "room-chart", t, g), 0);
+    return `<div class="cols"><div class="col">${hero}${controls}</div><div class="col">${chart}${this._customWeekCard(z)}${devs}</div></div>`;
+  }
+
+  // A valve's weekly schedule as text, "00:00/16 07:00/19 10:00/16 10:00/16 17:00/19 23:00/16": up to six changes a day,
+  // unused ones repeated. Returns the changes as { m: minutes into the day, t: temperature } in order.
+  _parseDay(text) {
+    const out = [];
+    for (const tok of String(text || "").trim().split(/\s+/)) {
+      const m = /^(\d{1,2}):(\d{2})\/(-?\d+(?:\.\d+)?)$/.exec(tok);
+      if (m) out.push({ m: +m[1] * 60 + +m[2], t: +m[3] });
+    }
+    out.sort((a, b) => a.m - b.m);
+    return out.filter((c, i) => i === 0 || c.m !== out[i - 1].m); // a repeat of the same minute is padding
+  }
+
+  // The week as blocks for the schedule view, or null if the valve has nothing stored.
+  _customWeek(z) {
+    const days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
+    if (!days.some((d) => z.scheduleEnts?.[d])) return null;
+    const parsed = days.map((d) => this._parseDay(this._val(z.scheduleEnts[d])));
+    if (!parsed.some((p) => p.length)) return { empty: true };
+    const mon = new Date(); mon.setHours(0, 0, 0, 0); mon.setDate(mon.getDate() - ((mon.getDay() + 6) % 7));
+    const monday = mon.getTime(), data = [];
+    parsed.forEach((p, i) => {
+      if (!p.length) return;
+      // Before the day's first change the previous day's last setting carries on.
+      const prev = parsed[(i + 6) % 7], carry = prev.length ? prev[prev.length - 1].t : null;
+      const edges = p[0].m > 0 && carry != null ? [{ m: 0, t: carry }, ...p] : p;
+      edges.forEach((c, k) => {
+        const end = k + 1 < edges.length ? edges[k + 1].m : 1440, last = data[data.length - 1];
+        const s = monday + i * 864e5 + c.m * 6e4, e = monday + i * 864e5 + end * 6e4;
+        if (e <= s) return;
+        if (last && last.temp === c.t && last.e === s) last.e = e; // neighbouring blocks at one temperature are one block
+        else data.push({ s, e, temp: c.t });
+      });
+    });
+    return { monday, data: { [z.id]: data } };
+  }
+
+  _customWeekCard(z) {
+    const w = this._customWeek(z);
+    if (!w) return "";
+    const note = `This is the schedule Home Assistant has stored for the valve. Zigbee2MQTT cannot read it back from the valve, so it is only right if it was set through Home Assistant.`;
+    if (w.empty) return `<div class="card"><h3>Schedule</h3>${this._empty("calendar-remove-outline", "No schedule stored", "The valve's weekly schedule entities have no value yet.")}<p class="hint">${note}</p></div>`;
+    const { todayIdx, nowPct, blocksFor, axis } = this._schedKit(w);
+    const week = DAYS.map((dn, i) => `<div class="drow"><span class="dn ${i === todayIdx ? "today" : ""}">${dn}${i === todayIdx ? "<small>today</small>" : ""}</span>
+      <div class="track">${blocksFor(z.id, i)}${i === todayIdx ? `<div class="nowline" style="left:${nowPct}%"></div>` : ""}</div></div>`).join("");
+    const legend = `<div class="legend grad"><span>16°</span><div class="gscale"><i style="background:linear-gradient(90deg,${C.peter},${C.nephritis} 60%,${C.carrot})"></i><b style="left:60%">19°</b></div><span>21°</span></div>`;
+    return `<div class="card"><div class="cardhead"><h3>Schedule</h3></div>${axis}${week}${legend}<p class="hint">${note}</p></div>`;
+  }
+
+  _fillCustomChart(z, id, t, g) {
+    const host = this.shadowRoot.getElementById(id);
+    if (!host || this._zone !== z.id) return;
+    host.innerHTML = this._chartSVG(id, { hours: 24, panels: [{
+      title: "Temperature (°C)", height: 300, unit: "°C", range: tempScale(t, g),
+      series: [
+        { name: "Temperature", pts: t, color: "var(--cold)", w: 3.2, area: true, smooth: true },
+        { name: "Target", pts: g, color: "var(--ok)", step: true, clip: true, dash: "6 4", w: 2 },
+      ],
+      bands: [],
+    }] });
+    this._bindCharts();
+  }
+
+  // The valve's own readings are attributes of its climate entity (not a sensor), so the chart is drawn from the attributes
+  // Home Assistant recorded: the room temperature, and the target.
+  async _customHistory(hours) {
+    const out = {};
+    for (const r of this._map?.custom_rooms || []) {
+      if (!r.climate) continue;
+      const key = `attr:${hours}:${r.climate}`, hit = this._hist[key];
+      let rows = hit && Date.now() - hit.at < 4 * MIN ? hit.rows : null;
+      if (!rows) {
+        const end = new Date(), start = new Date(end - hours * HOUR);
+        try {
+          const res = await this._hass.callWS({ type: "history/history_during_period", start_time: start.toISOString(), end_time: end.toISOString(),
+            entity_ids: [r.climate], minimal_response: false, no_attributes: false, significant_changes_only: false });
+          rows = (res[r.climate] || []).map((p) => {
+            const lu = p.lu ?? p.last_updated ?? p.lc, t = typeof lu === "number" ? lu * 1000 : Date.parse(lu), a = p.a || p.attributes || {};
+            return [t, num(a.current_temperature), num(a.temperature)];
+          }).filter((p) => Number.isFinite(p[0]));
+        } catch (e) { rows = []; }
+        this._hist[key] = { at: Date.now(), rows };
+      }
+      out[`c_${r.id}:t`] = rows.filter((p) => p[1] != null).map((p) => [p[0], p[1]]);
+      out[`c_${r.id}:g`] = rows.filter((p) => p[2] != null).map((p) => [p[0], p[2]]);
+    }
+    return out;
   }
 
   // The integration's options are changed in Home Assistant's own pages, so look again whenever this tab is opened or returned to.
@@ -1009,20 +1164,21 @@ class TadoDashPanel extends HTMLElement {
   }
 
   _customCard(z, floor) {
-    const t = this._spark?.[z.ents.temp] || [];
+    // The room temperature as it is shown: the external sensor's history if that is what the room uses, else the valve's own.
+    const t = (z.usingExt && this._spark?.[z.ents.temp]) || this._spark?.[`${z.id}:t`] || [], g = this._spark?.[`${z.id}:g`] || [];
     const pills = [
       z.usingExt ? `<span class="pill" title="The room temperature comes from your external sensor. The valve itself reads ${z.ownTemp != null ? f1(z.ownTemp) + "°" : "–"}">${icon("thermometer")}Sensor ${f1(z.extTemp)}°</span>` : z.extTemp != null ? `<span class="pill" title="Your external sensor, which is not used for the room temperature">${icon("thermometer")}Sensor ${f1(z.extTemp)}°</span>` : "",
-      z.valve != null ? `<span class="pill" title="How far open the valve is">${icon("radiator")}Valve ${f0(z.valve)}%</span>` : "",
+      z.valve != null ? `<span class="pill" title="${z.valveEst ? "Estimated from the target and room temperature: the valve does not report how far open it is" : "How far open the valve is"}">${icon("radiator")}${z.valveEst ? "Demand ~" : "Valve "}${f0(z.valve)}%</span>` : "",
       z.battery != null ? `<span class="pill" title="Battery">${icon("battery")}${/^\d/.test(z.battery) ? f0(num(z.battery)) + "%" : esc(z.battery)}</span>` : "",
     ].join("");
-    return `<div class="card room nt ${z.status}" draggable="true" data-floor="${floor}" data-z="${z.id}" data-a="more-info" data-e="${esc(z.main)}" title="Not run by Tado CE. Show history">
+    return `<div class="card room nt ${z.status}" draggable="true" data-floor="${floor}" data-z="${z.id}" data-a="open" title="Not run by Tado CE">
       <div class="row top"><span class="name">${icon("radiator")}${esc(z.name)}${this._windowIcon(z)}</span><span class="pill ${z.status}">${pillIcon(z.status)}${esc(z.label)}</span></div>
       <div class="row mid cardmid">
         <div class="temp">${f1(z.temp)}<small>°C</small></div>
         <span class="meta">${z.humidity != null ? `<span class="hum ${z.humidity > HUM_HIGH ? "hi" : ""}">${icon("water-percent")}${f0(z.humidity)}%</span>` : ""}</span>
         <div class="tgt"><span>Target</span><b>${z.shownTarget != null ? f1(z.shownTarget) + " °C" : "–"}</b></div>
       </div>
-      ${t.length ? sparkline(t, [], z.heating) : ""}
+      ${t.length ? sparkline(t, g, z.heating) : ""}
       ${pills ? `<div class="acchips">${pills}</div>` : ""}
       <div class="seg icons" role="group">
         <button class="${!z.off ? "on" : ""}" title="On" data-a="cmode" data-z="${z.id}" data-v="on">${icon("fire")}<span class="lb">On</span></button>
@@ -1171,7 +1327,7 @@ class TadoDashPanel extends HTMLElement {
       case "tab": this._settingsOpen = this._pollOpen = false; this._tab = v; this._zone = null; if (z) this._sel = z; if (v === "analytics" || v === "schedules") this._ensureSel(); if (v === "rooms") this._refreshCustom(); break;
       case "open":
         if (zone?.pairedTo) { (this._layout.sides ||= {})[zone.pairedTo] = "cool"; this._zone = this._sel = zone.pairedTo; break; }
-        this._zone = z; this._sel = z; break;
+        this._zone = z; if (!zone?.custom) this._sel = z; break;
       case "back": this._zone = null; break;
       case "menu": this.dispatchEvent(new CustomEvent("hass-toggle-menu", { bubbles: true, composed: true })); return;
       case "step": if (zone) this._setTarget(zone, (zone.shownTarget ?? zone.temp ?? 20) + parseFloat(v) * zone.step); return;
@@ -1179,6 +1335,8 @@ class TadoDashPanel extends HTMLElement {
       case "acmode": if (zone) this._call("climate", "set_hvac_mode", { entity_id: zone.main, hvac_mode: v }); return;
       case "noop": return;
       case "cmode": if (zone) this._customMode(zone, v === "on"); return;
+      case "cmodeset": if (zone) this._call("climate", "set_hvac_mode", { entity_id: zone.main, hvac_mode: v }); return;
+      case "cpreset": if (zone) this._call("climate", "set_preset_mode", { entity_id: zone.main, preset_mode: v }); return;
       case "addroom":
         this._settingsOpen = false;
         try { history.pushState(null, "", "/config/integrations/integration/tado_dash"); window.dispatchEvent(new CustomEvent("location-changed")); } catch (e) { location.href = "/config/integrations/integration/tado_dash"; }
@@ -1276,7 +1434,7 @@ class TadoDashPanel extends HTMLElement {
     else if (!this._map) body = this._empty("timer-sand", "Loading…", "");
     else if (!this._zones.length) body = this._empty("radiator-off", "No Tado CE rooms found",
       "Tado Dash reads the entities Tado CE creates. Make sure Tado CE is set up and has finished its first sync.");
-    else if (room) body = this._viewRoom(room);
+    else if (room) body = room.custom ? this._viewCustomRoom(room) : this._viewRoom(room);
     else body = { rooms: () => this._viewRooms(), trvs: () => this._viewTrvs(), ac: () => this._viewAc(), analytics: () => this._viewAnalytics(),
       schedules: () => this._viewSchedules(), confidence: () => this._viewConfidence(), system: () => this._viewSystem() }[this._tab]();
 
@@ -1503,8 +1661,8 @@ class TadoDashPanel extends HTMLElement {
       const on = z.heating && !z.off, pct = on ? Math.round(z.power ?? 40) : 0;
       const sh = this._layout.show, nowT = sh.boilerTemp && z.temp != null ? `${f1(z.temp)}°` : "", goalT = sh.boilerTarget && z.shownTarget != null ? `${f1(z.shownTarget)}°` : "";
       const temps = nowT || goalT ? `<span class="bt">${[nowT, goalT].filter(Boolean).join(icon("arrow-right"))}</span>` : "";
-      return `<span class="bnode ${z.custom ? "nt" : ""} ${on ? "on" : ""} ${temps ? "bx" : ""}" ${z.custom ? `data-a="more-info" data-e="${esc(z.main)}"` : `data-a="open" data-z="${z.id}"`} data-side="${side}" data-pct="${pct}"
-        title="${esc(z.name)}: ${z.temp != null ? `${f1(z.temp)} °C, ` : ""}${z.shownTarget != null ? `target ${f1(z.shownTarget)} °C, ` : ""}${on ? `calling for heat, valve ${pct}% open` : "not calling for heat"}"><span class="bl">${esc(z.name)}${on ? `<small>${pct}%</small>` : ""}</span>${temps}</span>`;
+      return `<span class="bnode ${z.custom ? "nt" : ""} ${on ? "on" : ""} ${temps ? "bx" : ""}" data-a="open" data-z="${z.id}" data-side="${side}" data-pct="${pct}"
+        title="${esc(z.name)}: ${z.temp != null ? `${f1(z.temp)} °C, ` : ""}${z.shownTarget != null ? `target ${f1(z.shownTarget)} °C, ` : ""}${on ? `calling for heat, valve ${z.valveEst ? "about " : ""}${pct}% open${z.valveEst ? " (estimated)" : ""}` : "not calling for heat"}"><span class="bl">${esc(z.name)}${on ? `<small>${pct}%</small>` : ""}</span>${temps}</span>`;
     };
     // The floor name goes on the far side of its rooms from the boiler, so no wire runs through it.
     const side = (gs, name) => `<div class="bside" data-side="${name}">${gs.map((g) => {
@@ -1702,13 +1860,13 @@ class TadoDashPanel extends HTMLElement {
     const b = z.battery, n = b != null && /^\d+(\.\d+)?$/.test(b) ? num(b) : null;
     const low = b != null && (n != null ? n <= 20 : /low|crit/i.test(b));
     const batRow = `<div class="batpill ${b == null ? "" : low ? "bad" : "good"}" title="Battery">${icon(b == null ? "battery-unknown" : low ? "battery-alert" : "battery")}${b == null ? "–" : n != null ? f0(n) + "%" : esc(b)}</div>`;
-    const valve = `<span class="valvetap" data-a="more-info" data-e="${esc(z.main)}" title="Show history">${trvSVG(pct, calling)}</span>`;
+    const valve = `<span class="valvetap" data-a="more-info" data-e="${esc(z.main)}" title="${z.valveEst ? "Estimated demand: this valve does not report how far open it is. " : ""}Show history">${trvSVG(pct, calling)}</span>`;
     const open = pct != null ? pct > 0 : z.heating;
-    const head = `<div class="row top"><span class="name">${icon("radiator")}${esc(z.name)}${this._windowIcon(z)}</span>${z.unavailable ? `<span class="pill bad">Offline</span>` : `<span class="pill ${open ? "heating" : ""}">${open ? `<span class="vl">Valve open</span><span class="vs">Open</span>` : `<span class="vl">Valve closed</span><span class="vs">Closed</span>`}</span>`}</div>`;
+    const head = `<div class="row top"><span class="name">${icon("radiator")}${esc(z.name)}${this._windowIcon(z)}</span>${z.unavailable ? `<span class="pill bad">Offline</span>` : `<span class="pill ${open ? "heating" : ""}" ${z.valveEst ? `title="Estimated from the target and room temperature"` : ""}>${z.valveEst ? (open ? `<span class="vl">Demand ~${f0(pct)}%</span><span class="vs">~${f0(pct)}%</span>` : `<span class="vl">No demand</span><span class="vs">None</span>`) : open ? `<span class="vl">Valve open</span><span class="vs">Open</span>` : `<span class="vl">Valve closed</span><span class="vs">Closed</span>`}</span>`}</div>`;
     const own = z.ownTemp != null ? f1(z.ownTemp) : null, ext = z.extTemp != null ? f1(z.extTemp) : null, hasExt = z.extTemp != null;
     const sign = (v) => (v == null ? "–" : `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}`);
     if (this._layout.compact) {
-      return `<div class="card trvcard nt compact" data-a="more-info" data-e="${esc(z.main)}" title="Not run by Tado CE. Show history">${head}
+      return `<div class="card trvcard nt compact" data-a="open" data-z="${z.id}" title="Not run by Tado CE">${head}
         <div class="trvbody">${valve}<div class="trvlist">
           <div class="trvr" title="The valve's own reading"><span>TRV</span><b>${own != null ? own + "°" : "–"}</b></div>
           ${hasExt ? `<div class="trvr" title="External room sensor"><span>Room</span><b>${ext}°</b></div>` : ""}
@@ -1716,7 +1874,7 @@ class TadoDashPanel extends HTMLElement {
           ${batRow}
         </div></div></div>`;
     }
-    return `<div class="card trvcard nt" data-a="more-info" data-e="${esc(z.main)}" title="Not run by Tado CE. Show history">
+    return `<div class="card trvcard nt" data-a="open" data-z="${z.id}" title="Not run by Tado CE">
       ${head}
       ${valve}
       <div class="trvtemps ${hasExt ? "" : "nosensor"}">
@@ -2408,8 +2566,8 @@ This uses roughly 2–8 Tado API calls for each room.`)) return;
   }
 
   // The pieces the schedule views share: the colour scale, a room's blocks on a day, and the hour axis.
-  _schedKit() {
-    const monday = this._cal.monday, now = new Date();
+  _schedKit(src = this._cal) {
+    const monday = src.monday, now = new Date();
     const todayIdx = (now.getDay() + 6) % 7;
     // Blue at 16 °C and below, green at 19 °C, orange at 21 °C and above, fading between. The scale is fixed
     // so a colour always means the same temperature, whichever room or week is showing.
@@ -2422,7 +2580,7 @@ This uses roughly 2–8 Tado API calls for each room.`)) return;
     };
     const blocksFor = (zid, day) => {
       const d0 = monday + day * 86400000, d1 = d0 + 86400000;
-      return (this._cal.data[zid] || []).filter((b) => b.e > d0 && b.s < d1).map((b) => {
+      return (src.data[zid] || []).filter((b) => b.e > d0 && b.s < d1).map((b) => {
         const s = Math.max(b.s, d0), e = Math.min(b.e, d1);
         const l = ((s - d0) / 86400000) * 100, w = ((e - s) / 86400000) * 100;
         const lab = w > 9 ? `${b.temp != null ? f1(b.temp) + "°" : ""}` : "";
@@ -2707,6 +2865,7 @@ button{font:inherit;color:inherit}
 .chip.fire{background:var(--heat);border-color:var(--heat);color:#fff}.chip.fire b,.chip.fire .i{color:#fff}
 .chip.push{margin-left:auto}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+.line[data-a]{cursor:pointer}
 .card.nt{border-color:color-mix(in srgb,var(--heat) 22%,var(--line))}
 .bnode.nt{outline:1px solid color-mix(in srgb,var(--heat) 28%,transparent);outline-offset:-1px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--ha-card-border-radius,12px);padding:16px;margin-bottom:14px}

@@ -30,5 +30,6 @@ ROOM_FIELDS = (
     "battery_sensor",
     "valve_sensor",
     "offset_sensor",
+    "demand_estimate",
     "area",
 )

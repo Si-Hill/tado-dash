@@ -72,6 +72,8 @@ def clean_room(user_input: dict[str, Any], room_id: str) -> dict[str, Any]:
         room[key] = value
     # Using the external sensor in place of the valve's own reading only makes sense if there is one.
     room["temp_override"] = bool(room.get("temp_override") and room.get("temp_sensor"))
+    if not room.get("demand_estimate"):
+        room.pop("demand_estimate", None)
     return room
 
 
@@ -160,6 +162,9 @@ class TadoDashOptionsFlow(OptionsFlow):
                 opt("valve_sensor"): EntitySelector(
                     EntitySelectorConfig(domain=["sensor", "number"])
                 ),
+                vol.Optional(
+                    "demand_estimate", default=room.get("demand_estimate", False)
+                ): BooleanSelector(),
                 opt("offset_sensor"): EntitySelector(
                     EntitySelectorConfig(domain=["sensor", "number"])
                 ),

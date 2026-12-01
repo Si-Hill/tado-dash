@@ -7,6 +7,7 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -18,7 +19,7 @@ from custom_components.tado_dash.const import (
     DOMAIN,
     PANEL_URL_PATH,
 )
-from custom_components.tado_dash.websocket_api import ws_map, ws_version
+from custom_components.tado_dash.websocket_api import find_schedule_entities, ws_map, ws_version
 
 
 @pytest.fixture(autouse=True)
@@ -230,3 +231,25 @@ async def test_ws_map_returns_the_custom_rooms(hass: HomeAssistant) -> None:
 
     ws_map(hass, Conn(), {"id": 1, "type": "tado_dash/map"})
     assert sent["result"]["custom_rooms"] == [room]
+
+
+async def test_demand_estimate_is_stored_only_when_on() -> None:
+    on = clean_room({"name": "Study", "climate": "climate.study", "demand_estimate": True}, "x")
+    off = clean_room({"name": "Study", "climate": "climate.study", "demand_estimate": False}, "x")
+    assert on["demand_estimate"] is True
+    assert "demand_estimate" not in off
+
+
+async def test_finds_a_valves_weekly_schedule_entities(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain="mqtt", data={})
+    entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(config_entry_id=entry.entry_id, identifiers={("mqtt", "0x1")})
+    reg = er.async_get(hass)
+    reg.async_get_or_create("climate", "mqtt", "c1", suggested_object_id="spare", config_entry=entry, device_id=device.id)
+    reg.async_get_or_create(
+        "text", "mqtt", "0x1_weekly_schedule_friday_zigbee2mqtt",
+        suggested_object_id="spare_weekly_schedule_friday", config_entry=entry, device_id=device.id,
+    )
+    reg.async_get_or_create("text", "mqtt", "other", suggested_object_id="spare_note", config_entry=entry, device_id=device.id)
+    assert find_schedule_entities(reg, "climate.spare") == {"friday": "text.spare_weekly_schedule_friday"}
+    assert find_schedule_entities(reg, "climate.missing") == {}

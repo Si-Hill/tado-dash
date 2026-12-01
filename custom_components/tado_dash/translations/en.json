@@ -43,6 +43,7 @@
           "window_sensor": "Window or door sensor",
           "battery_sensor": "Battery sensor",
           "valve_sensor": "Valve position (how far open)",
+          "demand_estimate": "Estimate the valve demand from the target and room temperature (if there is no valve position)",
           "offset_sensor": "Temperature offset (calibration)",
           "area": "Area (to place it on a floor)"
         }
@@ -64,6 +65,7 @@
           "window_sensor": "Window or door sensor",
           "battery_sensor": "Battery sensor",
           "valve_sensor": "Valve position (how far open)",
+          "demand_estimate": "Estimate the valve demand from the target and room temperature (if there is no valve position)",
           "offset_sensor": "Temperature offset (calibration)",
           "area": "Area (to place it on a floor)"
         }

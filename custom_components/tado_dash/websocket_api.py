@@ -19,6 +19,25 @@ from .const import CONF_CUSTOM_ROOMS, DOMAIN, TADO_CE_DOMAIN
 from .mapping import build_map
 
 
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def find_schedule_entities(entity_reg: er.EntityRegistry, climate_id: str) -> dict[str, str]:
+    """The text entities that hold a valve's weekly schedule (Zigbee2MQTT's ``weekly_schedule_<day>``), by day."""
+    entry = entity_reg.async_get(climate_id)
+    if entry is None or not entry.device_id:
+        return {}
+    found: dict[str, str] = {}
+    for other in er.async_entries_for_device(entity_reg, entry.device_id):
+        if other.domain != "text":
+            continue
+        for day in _WEEKDAYS:
+            key = f"weekly_schedule_{day}"
+            if key in other.entity_id or key in (other.unique_id or ""):
+                found[day] = other.entity_id
+    return found
+
+
 @dataclass(frozen=True)
 class _Entry:
     entity_id: str
@@ -73,7 +92,11 @@ def ws_map(
         result["tado_ce_version"] = ""
     # Rooms the user added that Tado CE does not run (see the integration's options).
     entries_ = hass.config_entries.async_entries(DOMAIN)
-    result["custom_rooms"] = list(entries_[0].options.get(CONF_CUSTOM_ROOMS, [])) if entries_ else []
+    rooms = list(entries_[0].options.get(CONF_CUSTOM_ROOMS, [])) if entries_ else []
+    result["custom_rooms"] = [
+        {**room, "schedule_entities": find_schedule_entities(entity_reg, room["climate"])} if room.get("climate") else room
+        for room in rooms
+    ]
     result["floors"] = [
         {"id": floor.floor_id, "name": floor.name, "level": floor.level}
         for floor in floor_reg.async_list_floors()
