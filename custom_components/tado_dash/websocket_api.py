@@ -15,7 +15,7 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 from homeassistant.loader import IntegrationNotLoaded, async_get_loaded_integration
 
-from .const import DOMAIN, TADO_CE_DOMAIN
+from .const import CONF_CUSTOM_ROOMS, DOMAIN, TADO_CE_DOMAIN
 from .mapping import build_map
 
 
@@ -71,6 +71,9 @@ def ws_map(
         result["tado_ce_version"] = str(async_get_loaded_integration(hass, TADO_CE_DOMAIN).version or "")
     except IntegrationNotLoaded:
         result["tado_ce_version"] = ""
+    # Rooms the user added that Tado CE does not run (see the integration's options).
+    entries_ = hass.config_entries.async_entries(DOMAIN)
+    result["custom_rooms"] = list(entries_[0].options.get(CONF_CUSTOM_ROOMS, [])) if entries_ else []
     result["floors"] = [
         {"id": floor.floor_id, "name": floor.name, "level": floor.level}
         for floor in floor_reg.async_list_floors()

@@ -27,7 +27,8 @@ const VERSION_Q = SELF.includes("?") ? SELF.slice(SELF.indexOf("?")) : "";
 const LOADED_VERSION = new URLSearchParams(VERSION_Q).get("v") || window.TADO_DASH_VERSION || ""; // the Tado Dash version this page loaded (the dev harness sets the global)
 const OPT_MS = 90000; // how long to show a requested change while waiting for Tado CE to confirm it
 const TABS = ["rooms", "trvs", "ac", "analytics", "schedules", "confidence", "system"];
-const SHOW_DEFAULTS = { hotWater: true, boilerRooms: true, boilerTrvs: true, boilerTemp: true, boilerTarget: true }; // what the Rooms / TRV's tabs show
+const TAB_NAMES = { rooms: "Rooms", trvs: "TRV's", ac: "AC", analytics: "Analytics", schedules: "Schedules", confidence: "Confidence", system: "System" };
+const SHOW_DEFAULTS = { hotWater: true, boilerRooms: true, boilerTrvs: true, boilerTemp: true, boilerTarget: true, ...Object.fromEntries(TABS.map((t) => [`tab_${t}`, true])) }; // what the Rooms / TRV's tabs show
 // The colours the Analytics figures already use, which is all the colour picker offers.
 const STAT_COLORS = [["Blue", "var(--cold)"], ["Orange", "var(--heat)"], ["Teal", "var(--accent)"], ["Green", "var(--ok)"], ["Amber", "var(--warn)"],
   ["Red", "var(--bad)"], ["Purple", "var(--wis)"], ["Pale blue", "var(--humhi)"], ["Grey", "var(--mut)"]];
@@ -487,7 +488,7 @@ class TadoDashPanel extends HTMLElement {
     this._onKey = (e) => { if (e.key === "Escape" && (this._settingsOpen || this._pollOpen)) { this._settingsOpen = this._pollOpen = false; this._render(); } };
     this._drag = null;
     this._onPopState = (e) => this._onPop(e);
-    this._onVisible = () => { if (!document.hidden) this._checkVersion(); };
+    this._onVisible = () => { if (!document.hidden) { this._checkVersion(); if (this._tab === "rooms") this._refreshCustom(); } };
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
     this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
     this.shadowRoot.addEventListener("dragstart", (e) => this._onDragStart(e));
@@ -852,6 +853,7 @@ class TadoDashPanel extends HTMLElement {
       const ext = this._st(z.entities.climate || z.entities.ac_climate)?.attributes?.external_temp_sensor;
       if (ext) ids.push(ext);
     }
+    for (const r of this._map?.custom_rooms || []) ids.push(r.climate, r.temp_sensor, r.humidity_sensor, r.window_sensor, r.battery_sensor, r.valve_sensor, r.offset_sensor);
     ids.push(...Object.values(this._home.hub));
     for (const d of Object.values(this._home.devices || {})) ids.push(...Object.values(d.entities));
     return ids;
@@ -897,7 +899,7 @@ class TadoDashPanel extends HTMLElement {
   async _refreshHistory() {
     if (!this._home) return;
     const zones = this._zones;
-    const ids = zones.flatMap((z) => [z.ents.temp, z.ents.target]);
+    const ids = [...zones, ...this._customZones].flatMap((z) => [z.ents.temp, z.ents.target]);
     this._spark = await this._history(ids, SPARK_HOURS);
     this._render();
   }
@@ -949,8 +951,86 @@ class TadoDashPanel extends HTMLElement {
   }
 
   _zoneById(id) {
+    if (String(id).startsWith("c_")) return this._customZones.find((z) => z.id === id);
     if (this._zc) return this._zc.find((z) => z.id === id);
     return this._zones.find((z) => z.id === id); // the whole list, so a room with an air conditioner is paired
+  }
+
+  /* ----- rooms that Tado CE does not run: another make of valve, set up in the integration's options ----- */
+
+  get _customZones() {
+    if (this._cc) return this._cc;
+    const zones = (this._map?.custom_rooms || []).filter((r) => r.climate).map((r) => this._customVM(r))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (this._inRender) this._cc = zones;
+    return zones;
+  }
+
+  // The same figures a Tado room card needs, from a plain Home Assistant climate entity and the sensors the user chose.
+  _customVM(r) {
+    const id = `c_${r.id}`, main = this._st(r.climate), a = main?.attributes || {};
+    const ext = r.temp_sensor ? this._n(r.temp_sensor) : null, own = num(a.current_temperature);
+    const temp = r.temp_override && ext != null ? ext : own ?? ext;
+    const target = num(a.temperature), pend = this._pending[id];
+    const off = main?.state === "off", unavailable = !main || main.state === "unavailable";
+    const window = !!r.window_sensor && this._st(r.window_sensor)?.state === "on";
+    const heating = a.hvac_action === "heating";
+    let status = "idle", label = "Standby";
+    if (unavailable) { status = "off"; label = "Unavailable"; }
+    else if (off) { status = "off"; label = "Off"; }
+    else if (window) { status = "window"; label = "Window open"; }
+    else if (heating) { status = "heating"; label = "Heating"; }
+    const reg = this._hass.entities?.[r.climate], area = r.area || reg?.area_id || this._hass.devices?.[reg?.device_id]?.area_id || null;
+    const batt = r.battery_sensor ? this._st(r.battery_sensor) : null;
+    return {
+      id, custom: true, name: r.name || a.friendly_name || r.climate, main: r.climate, mainState: main, attrs: a, type: "heating",
+      temp, ownTemp: own, extTemp: ext, usingExt: !!r.temp_override && ext != null, target, shownTarget: pend ? pend.t : target,
+      humidity: r.humidity_sensor ? this._n(r.humidity_sensor) : num(a.current_humidity), off, unavailable, window, heating, status, label,
+      step: num(a.target_temp_step) || 0.5, min: num(a.min_temp) ?? 5, max: num(a.max_temp) ?? 30,
+      offset: r.offset_sensor ? this._n(r.offset_sensor) : null, hasOffset: !!r.offset_sensor,
+      valve: r.valve_sensor ? this._n(r.valve_sensor) : null, power: r.valve_sensor ? this._n(r.valve_sensor) : null,
+      battery: batt && !["unknown", "unavailable"].includes(batt.state) ? batt.state : null,
+      modes: a.hvac_modes || [], ents: { temp: r.temp_sensor || null, target: null, humidity: r.humidity_sensor || null },
+      area, floorId: this._map?.areas?.[area]?.floor_id || null,
+    };
+  }
+
+  // The integration's options are changed in Home Assistant's own pages, so look again whenever this tab is opened or returned to.
+  async _refreshCustom() {
+    try {
+      const m = await this._hass.callWS({ type: "tado_dash/map" });
+      if (JSON.stringify(m.custom_rooms) !== JSON.stringify(this._map?.custom_rooms)) { this._map.custom_rooms = m.custom_rooms || []; this._render(); }
+    } catch (e) { /* offline: keep what is shown */ }
+  }
+
+  _customMode(z, on) {
+    const modes = z.modes, mode = on ? ["heat", "auto", "heat_cool"].find((m) => modes.includes(m)) || modes.find((m) => m !== "off") || "heat" : "off";
+    this._call("climate", "set_hvac_mode", { entity_id: z.main, hvac_mode: mode });
+  }
+
+  _customCard(z, floor) {
+    const t = this._spark?.[z.ents.temp] || [];
+    const pills = [
+      z.usingExt ? `<span class="pill" title="The room temperature comes from your external sensor. The valve itself reads ${z.ownTemp != null ? f1(z.ownTemp) + "°" : "–"}">${icon("thermometer")}Sensor ${f1(z.extTemp)}°</span>` : z.extTemp != null ? `<span class="pill" title="Your external sensor, which is not used for the room temperature">${icon("thermometer")}Sensor ${f1(z.extTemp)}°</span>` : "",
+      z.valve != null ? `<span class="pill" title="How far open the valve is">${icon("radiator")}Valve ${f0(z.valve)}%</span>` : "",
+      z.battery != null ? `<span class="pill" title="Battery">${icon("battery")}${/^\d/.test(z.battery) ? f0(num(z.battery)) + "%" : esc(z.battery)}</span>` : "",
+    ].join("");
+    return `<div class="card room nt ${z.status}" draggable="true" data-floor="${floor}" data-z="${z.id}" data-a="more-info" data-e="${esc(z.main)}" title="Not run by Tado CE. Show history">
+      <div class="row top"><span class="name">${icon("radiator")}${esc(z.name)}${this._windowIcon(z)}</span><span class="pill ${z.status}">${pillIcon(z.status)}${esc(z.label)}</span></div>
+      <div class="row mid cardmid">
+        <div class="temp">${f1(z.temp)}<small>°C</small></div>
+        <span class="meta">${z.humidity != null ? `<span class="hum ${z.humidity > HUM_HIGH ? "hi" : ""}">${icon("water-percent")}${f0(z.humidity)}%</span>` : ""}</span>
+        <div class="tgt"><span>Target</span><b>${z.shownTarget != null ? f1(z.shownTarget) + " °C" : "–"}</b></div>
+      </div>
+      ${t.length ? sparkline(t, [], z.heating) : ""}
+      ${pills ? `<div class="acchips">${pills}</div>` : ""}
+      <div class="seg icons" role="group">
+        <button class="${!z.off ? "on" : ""}" title="On" data-a="cmode" data-z="${z.id}" data-v="on">${icon("fire")}<span class="lb">On</span></button>
+        <button class="off ${z.off ? "on" : ""}" title="Off" data-a="cmode" data-z="${z.id}" data-v="off">${icon("power")}<span class="lb">Off</span></button>
+      </div>
+      <div class="seg stepbar" role="group">
+        <button title="Lower target" data-a="step" data-z="${z.id}" data-v="-1">${icon("minus")}</button>
+        <button title="Raise target" data-a="step" data-z="${z.id}" data-v="1">${icon("plus")}</button></div></div>`;
   }
 
   _setTarget(z, t) {
@@ -1074,6 +1154,11 @@ class TadoDashPanel extends HTMLElement {
         this.dispatchEvent(new CustomEvent("hass-more-info", { detail: { entityId: el.dataset.e }, bubbles: true, composed: true }));
         break;
       case "floor-mv": this._moveFloor(el.dataset.f, parseInt(v, 10)); break;
+      case "tab-toggle": {
+        const k = `tab_${v}`, show = this._layout.show;
+        if (TABS.includes(v) && v !== "rooms") { show[k] = !show[k]; this._saveLayout(); } // Rooms is always shown
+        break;
+      }
       case "compact": this._layout.compact = !this._layout.compact; this._saveLayout(); break;
       case "settings": this._settingsOpen = !this._settingsOpen; break;
       case "settings-close": this._settingsOpen = false; this._colourOpen = null; this._resetArm = null; break;
@@ -1083,7 +1168,7 @@ class TadoDashPanel extends HTMLElement {
         this._call("select", "select_option", { entity_id: id, option: v }).then((ok) => { if (!ok) { delete this._selOpt[id]; this._render(); } });
         break;
       }
-      case "tab": this._settingsOpen = this._pollOpen = false; this._tab = v; this._zone = null; if (z) this._sel = z; if (v === "analytics" || v === "schedules") this._ensureSel(); break;
+      case "tab": this._settingsOpen = this._pollOpen = false; this._tab = v; this._zone = null; if (z) this._sel = z; if (v === "analytics" || v === "schedules") this._ensureSel(); if (v === "rooms") this._refreshCustom(); break;
       case "open":
         if (zone?.pairedTo) { (this._layout.sides ||= {})[zone.pairedTo] = "cool"; this._zone = this._sel = zone.pairedTo; break; }
         this._zone = z; this._sel = z; break;
@@ -1093,6 +1178,11 @@ class TadoDashPanel extends HTMLElement {
       case "hold": if (zone) this._hold(zone, v); return;
       case "acmode": if (zone) this._call("climate", "set_hvac_mode", { entity_id: zone.main, hvac_mode: v }); return;
       case "noop": return;
+      case "cmode": if (zone) this._customMode(zone, v === "on"); return;
+      case "addroom":
+        this._settingsOpen = false;
+        try { history.pushState(null, "", "/config/integrations/integration/tado_dash"); window.dispatchEvent(new CustomEvent("location-changed")); } catch (e) { location.href = "/config/integrations/integration/tado_dash"; }
+        return;
       case "timetable":
         if (zone && v !== zone.attrs?.active_timetable) { if (this._ttArm?.z === z && this._ttArm.v === v) this._setTimetable(zone, v); else this._ttArm = { z, v }; }
         break;
@@ -1192,8 +1282,7 @@ class TadoDashPanel extends HTMLElement {
 
     const inRoom = room;
     const title = room ? room.name : "Tado Dash";
-    const hasAc = this._zones.some((z) => z.type === "ac");
-    const tabs = [["rooms", "Rooms"], ["trvs", "TRV's"], ...(hasAc ? [["ac", "AC"]] : []), ["analytics", "Analytics"], ["schedules", "Schedules"], ["confidence", "Confidence"], ["system", "System"]];
+    const tabs = TABS.filter((t) => t === "rooms" || this._layout.show[`tab_${t}`] !== false).map((t) => [t, TAB_NAMES[t]]);
     this.shadowRoot.innerHTML = `<style>${STYLE}</style>
       <div class="page">
         <header>
@@ -1208,7 +1297,7 @@ class TadoDashPanel extends HTMLElement {
         <div class="content"><div class="wrap">${body}</div></div>
         ${this._settingsOpen && !inRoom ? this._settingsModal() : ""}${this._pollOpen && !inRoom ? this._pollingModal() : ""}
       </div>`;
-    } finally { this._inRender = false; this._zc = null; }
+    } finally { this._inRender = false; this._zc = null; this._cc = null; }
     const sc = this.shadowRoot.querySelector(".content");
     const key = `${this._tab}:${this._zone}`;
     if (sc) sc.scrollTop = prevTab === key ? top : 0;
@@ -1262,23 +1351,23 @@ class TadoDashPanel extends HTMLElement {
   /* ----- rooms ----- */
 
   _viewRooms() {
-    const zones = this._roomZones(), hub = this._hub;
-    const heating = zones.filter((z) => z.heating).length;
+    const zones = this._roomZones(), hub = this._hub, custom = this._customZones;
+    const heating = zones.filter((z) => z.heating).length + custom.filter((z) => z.heating).length;
     const outside = hub.n("outside_temp");
     const away = hub.get("home")?.state === "off";
     const alerts = hub.n("home_insights");
     const showHomeChip = (this._map?.homes?.length || 0) > 1;
     const f = this._filter;
     const chips = chipBar(
-      chip("home-outline", "Rooms", zones.length, f === "all" ? "on" : "", `data-a="filter" data-v="all"`)
+      chip("home-outline", "Rooms", zones.length + custom.length, f === "all" ? "on" : "", `data-a="filter" data-v="all"`)
         + chip("fire", "Heating", heating, (heating ? "heat " : "") + (f === "heating" ? "on" : ""), `data-a="filter" data-v="heating"`),
       [outside != null ? chip("thermometer", "Outside", `${f1(outside)} °C`) : "", this._boilerChip(),
         showHomeChip && hub.get("home") ? chip(away ? "home-export-outline" : "home-account", "Home", away ? "Away" : "Home") : "",
         alerts ? chip("lightbulb-alert-outline", "Insights", alerts, alerts > 0 ? "warn" : "", `data-a="tab" data-v="confidence"`) : ""].join(""),
       this._compactChip() + this._settingsChip());
     // In a grid of its own with the same columns as the room cards, spanning two of them.
-    const boiler = this._layout.show.boilerRooms ? `<div class="grid boilerrow bc${this._layout.boilerCols} ${this._layout.compact ? "compact" : ""}">${this._boilerCard(zones.filter((z) => z.type === "heating"))}</div>` : "";
-    const shown = this._visibleZones();
+    const boiler = this._layout.show.boilerRooms ? `<div class="grid boilerrow bc${this._layout.boilerCols} ${this._layout.compact ? "compact" : ""}">${this._boilerCard([...zones.filter((z) => z.type === "heating"), ...custom])}</div>` : "";
+    const shown = [...this._visibleZones(), ...(this._filter === "heating" ? custom.filter((z) => z.heating) : custom)];
     const groups = this._groups(shown);
     const body = !shown.length
       ? `<div class="card">${this._empty("radiator-off", "No rooms are heating", "Nothing is calling for heat right now. Select Rooms to see them all.")}</div>`
@@ -1286,7 +1375,7 @@ class TadoDashPanel extends HTMLElement {
         const head = g.titled ? `<div class="floorhead"><h2>${esc(g.name)}</h2><small>${g.zones.length} room${g.zones.length === 1 ? "" : "s"}</small><span class="sp"></span>
           ${groups.length > 1 ? `<button class="mv" title="Move this floor up" data-a="floor-mv" data-f="${g.id}" data-v="-1" ${i === 0 ? "disabled" : ""}>${icon("chevron-up")}</button>
           <button class="mv" title="Move this floor down" data-a="floor-mv" data-f="${g.id}" data-v="1" ${i === groups.length - 1 ? "disabled" : ""}>${icon("chevron-down")}</button>` : ""}</div>` : "";
-        return `<section class="floor">${head}<div class="grid ${this._layout.compact ? "compact" : ""}" data-floor="${g.id}">${g.zones.map((z) => this._roomCard(z, g.id)).join("")}</div></section>`;
+        return `<section class="floor">${head}<div class="grid ${this._layout.compact ? "compact" : ""}" data-floor="${g.id}">${g.zones.map((z) => (z.custom ? this._customCard(z, g.id) : this._roomCard(z, g.id))).join("")}</div></section>`;
       }).join("");
     return `${chips}${boiler}${body}`;
   }
@@ -1300,7 +1389,7 @@ class TadoDashPanel extends HTMLElement {
   // signal, so this says the boiler is being asked to run, not that it is. Hot water is left out: its
   // "power" only says the zone is switched on (it stays on all day), not that the cylinder is heating.
   _callingForHeat() {
-    return this._zones.some((z) => z.type === "heating" && z.heating && !z.off);
+    return this._zones.some((z) => z.type === "heating" && z.heating && !z.off) || this._customZones.some((z) => z.heating && !z.off);
   }
 
   // The settings pill: opens a small modal with what the current tab can show.
@@ -1383,14 +1472,18 @@ class TadoDashPanel extends HTMLElement {
     const width = `<div class="optrow"><b>Columns wide</b><div class="seg" role="group">${[2, 3, 4].map((n) => `<button class="${this._layout.boilerCols === n ? "on" : ""}" data-a="bcols" data-v="${n}">${n}</button>`).join("")}</div></div>`;
     const temps = group("On the room chips", row("boilerTemp", "Room temperatures", "Each room's current temperature.", !s[boiler]) +
       row("boilerTarget", "Target temperatures", "Each room's target temperature.", !s[boiler]));
+    const tabsCard = `<div class="sgroup tabsgrp">Tabs to show</div><div class="chips tabchips" role="group">${TABS.map((t) =>
+      `<button class="chip tabchip ${t === "rooms" || s[`tab_${t}`] ? "fire" : ""}" data-a="tab-toggle" data-v="${t}" aria-pressed="${t === "rooms" || !!s[`tab_${t}`]}" ${t === "rooms" ? 'disabled title="The Rooms tab is always shown"' : ""}>${TAB_NAMES[t]}</button>`).join("")}</div>`;
+    const other = group("Rooms not on Tado", `<p class="hint">Rooms with another make of radiator valve are added in Home Assistant, and show here alongside the Tado ones.</p>
+      <button class="btn ghost" data-a="addroom">${icon("plus")}Add or change rooms</button>`);
     const rows = `<div class="mcols"><div class="mcol">${onTrvs
       ? group("Boiler card", row("boilerTrvs", "Show the boiler card", "The boiler with a line to each room that has a valve.") + width)
       : group("Hot water", row("hotWater", "Show the hot water card", "The hot water cylinder, if Tado CE has one.")) +
-        group("Boiler card", row("boilerRooms", "Show the boiler card", "The boiler with a line to each heating room.") + width)}</div><div class="mcol">${temps}</div></div>`;
+        group("Boiler card", row("boilerRooms", "Show the boiler card", "The boiler with a line to each heating room.") + width)}</div><div class="mcol">${temps}${other}</div></div>`;
     return `<div class="modal-back"><div class="modal wide" role="dialog" aria-modal="true" aria-label="Settings">
-      <div class="mhead"><h3>Settings</h3><small>${onTrvs ? "TRV's tab" : "Rooms tab"}</small><span class="sp"></span>
+      <div class="mhead"><h3>Settings</h3><span class="sp"></span>
         <button class="icon-btn" data-a="settings-close" title="Close">${icon("close")}</button></div>
-      ${rows}<div class="mfoot">${this._resetButton()}<button class="btn" data-a="settings-close">${icon("save")}Done</button></div></div></div>`;
+      ${tabsCard}<div class="sgroup tabsgrp tabname">${onTrvs ? "TRV's tab" : "Rooms tab"}</div>${rows}<div class="mfoot">${this._resetButton()}<button class="btn" data-a="settings-close">${icon("save")}Done</button></div></div></div>`;
   }
 
   // The entity behind the boiler temperature, for the standard Home Assistant history dialog.
@@ -1410,7 +1503,7 @@ class TadoDashPanel extends HTMLElement {
       const on = z.heating && !z.off, pct = on ? Math.round(z.power ?? 40) : 0;
       const sh = this._layout.show, nowT = sh.boilerTemp && z.temp != null ? `${f1(z.temp)}°` : "", goalT = sh.boilerTarget && z.shownTarget != null ? `${f1(z.shownTarget)}°` : "";
       const temps = nowT || goalT ? `<span class="bt">${[nowT, goalT].filter(Boolean).join(icon("arrow-right"))}</span>` : "";
-      return `<span class="bnode ${on ? "on" : ""} ${temps ? "bx" : ""}" data-a="open" data-z="${z.id}" data-side="${side}" data-pct="${pct}"
+      return `<span class="bnode ${z.custom ? "nt" : ""} ${on ? "on" : ""} ${temps ? "bx" : ""}" ${z.custom ? `data-a="more-info" data-e="${esc(z.main)}"` : `data-a="open" data-z="${z.id}"`} data-side="${side}" data-pct="${pct}"
         title="${esc(z.name)}: ${z.temp != null ? `${f1(z.temp)} °C, ` : ""}${z.shownTarget != null ? `target ${f1(z.shownTarget)} °C, ` : ""}${on ? `calling for heat, valve ${pct}% open` : "not calling for heat"}"><span class="bl">${esc(z.name)}${on ? `<small>${pct}%</small>` : ""}</span>${temps}</span>`;
     };
     // The floor name goes on the far side of its rooms from the boiler, so no wire runs through it.
@@ -1579,7 +1672,8 @@ class TadoDashPanel extends HTMLElement {
 
   _viewTrvs() {
     // Heating rooms with at least one radiator valve (Tado serials starting VA).
-    const all = this._zones.filter((z) => z.type === "heating" && z.devices.some((d) => /^VA/i.test(d.serial)));
+    const tado = this._zones.filter((z) => z.type === "heating" && z.devices.some((d) => /^VA/i.test(d.serial)));
+    const all = [...tado, ...this._customZones]; // plus the rooms added for another make of valve
     if (!all.length) {
       return `<div class="card">${this._empty("temperature-empty", "No radiator valves found", "Tado Dash shows rooms that have a Tado radiator valve (TRV). None were found in Tado CE.")}</div>`;
     }
@@ -1597,8 +1691,39 @@ class TadoDashPanel extends HTMLElement {
     }
     const body = chips + boiler + this._groups(zones).map((g) => `<section class="floor">
       ${g.titled ? `<div class="floorhead"><h2>${esc(g.name)}</h2><small>${g.zones.length} room${g.zones.length === 1 ? "" : "s"}</small></div>` : ""}
-      <div class="grid trvs ${this._layout.compact ? "compact" : ""}">${g.zones.map((z) => this._trvCard(z)).join("")}</div></section>`).join("");
+      <div class="grid trvs ${this._layout.compact ? "compact" : ""}">${g.zones.map((z) => (z.custom ? this._customTrvCard(z) : this._trvCard(z))).join("")}</div></section>`).join("");
     return `${body}<p class="hint center">The TRV figure is the valve's own reading before any offset: the temperature Tado reports, minus the offset applied to it.</p>`;
+  }
+
+  // A valve of another make on the TRV's tab: the valve drawing from its position sensor, and the temperatures it gives.
+  _customTrvCard(z) {
+    const calling = this._callingForHeat();
+    const pct = z.valve == null ? null : Math.max(0, Math.min(100, z.valve));
+    const b = z.battery, n = b != null && /^\d+(\.\d+)?$/.test(b) ? num(b) : null;
+    const low = b != null && (n != null ? n <= 20 : /low|crit/i.test(b));
+    const batRow = `<div class="batpill ${b == null ? "" : low ? "bad" : "good"}" title="Battery">${icon(b == null ? "battery-unknown" : low ? "battery-alert" : "battery")}${b == null ? "–" : n != null ? f0(n) + "%" : esc(b)}</div>`;
+    const valve = `<span class="valvetap" data-a="more-info" data-e="${esc(z.main)}" title="Show history">${trvSVG(pct, calling)}</span>`;
+    const open = pct != null ? pct > 0 : z.heating;
+    const head = `<div class="row top"><span class="name">${icon("radiator")}${esc(z.name)}${this._windowIcon(z)}</span>${z.unavailable ? `<span class="pill bad">Offline</span>` : `<span class="pill ${open ? "heating" : ""}">${open ? `<span class="vl">Valve open</span><span class="vs">Open</span>` : `<span class="vl">Valve closed</span><span class="vs">Closed</span>`}</span>`}</div>`;
+    const own = z.ownTemp != null ? f1(z.ownTemp) : null, ext = z.extTemp != null ? f1(z.extTemp) : null, hasExt = z.extTemp != null;
+    const sign = (v) => (v == null ? "–" : `${v > 0 ? "+" : v < 0 ? "−" : ""}${Math.abs(v).toFixed(1)}`);
+    if (this._layout.compact) {
+      return `<div class="card trvcard nt compact" data-a="more-info" data-e="${esc(z.main)}" title="Not run by Tado CE. Show history">${head}
+        <div class="trvbody">${valve}<div class="trvlist">
+          <div class="trvr" title="The valve's own reading"><span>TRV</span><b>${own != null ? own + "°" : "–"}</b></div>
+          ${hasExt ? `<div class="trvr" title="External room sensor"><span>Room</span><b>${ext}°</b></div>` : ""}
+          ${z.hasOffset ? `<div class="trvr" title="Offset applied to the valve"><span>Offset</span><b>${z.offset != null ? `${sign(z.offset)}°` : "–"}</b></div>` : `<div class="trvr"><span>Target</span><b>${z.shownTarget != null ? f1(z.shownTarget) + "°" : "–"}</b></div>`}
+          ${batRow}
+        </div></div></div>`;
+    }
+    return `<div class="card trvcard nt" data-a="more-info" data-e="${esc(z.main)}" title="Not run by Tado CE. Show history">
+      ${head}
+      ${valve}
+      <div class="trvtemps ${hasExt ? "" : "nosensor"}">
+        <div class="trvt"><span>TRV</span><b>${own != null ? `${own}<small>°C</small>` : "–"}</b><em>valve's own reading</em></div>
+        ${hasExt ? `<div class="trvt"><span>Room sensor</span><b>${ext}<small>°C</small></b><em>${z.usingExt ? "used" : "external"}</em></div>` : ""}
+        ${z.hasOffset ? `<div class="trvt"><span>Offset</span><b>${z.offset != null ? `${sign(z.offset)}<small>°C</small>` : "–"}</b><em>applied</em></div>` : `<div class="trvt"><span>Target</span><b>${z.shownTarget != null ? `${f1(z.shownTarget)}<small>°C</small>` : "–"}</b><em>${z.off ? "off" : "set"}</em></div>`}
+      </div>${batRow}</div>`;
   }
 
   _trvCard(z) {
@@ -2582,6 +2707,8 @@ button{font:inherit;color:inherit}
 .chip.fire{background:var(--heat);border-color:var(--heat);color:#fff}.chip.fire b,.chip.fire .i{color:#fff}
 .chip.push{margin-left:auto}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:14px}
+.card.nt{border-color:color-mix(in srgb,var(--heat) 22%,var(--line))}
+.bnode.nt{outline:1px solid color-mix(in srgb,var(--heat) 28%,transparent);outline-offset:-1px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--ha-card-border-radius,12px);padding:16px;margin-bottom:14px}
 .grid .card{margin:0}
 .card h3{margin:0 0 12px;font-size:16px;font-weight:500}
@@ -2718,6 +2845,7 @@ button{font:inherit;color:inherit}
 .mhead{display:flex;align-items:baseline;gap:10px}.mhead h3{margin:0;font-size:17px;font-weight:500}.mhead small{color:var(--mut);font-size:12px}
 .mhead .sp{flex:1}.mhead .icon-btn{align-self:center;padding:6px}
 .srow{display:flex;gap:12px;align-items:center;justify-content:space-between;padding:11px 0;border-top:1px solid var(--line);cursor:pointer}
+.sgroup.tabsgrp{margin:0 0 8px}.sgroup.tabname{margin-bottom:16px;padding-top:12px;border-top:1px solid var(--line)}.chips.tabchips{margin:0 0 16px}button.tabchip{font:inherit;font-size:13px;cursor:pointer}button.tabchip:disabled{cursor:default;opacity:.7}
 .sgroup{margin-top:14px;padding-bottom:2px;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--mut)}.mcol>.sgroup:first-child{margin-top:0}
 .srow.dim{opacity:.45;cursor:default}.srow.dim .tgl{cursor:default}
 .srow b{display:block;font-weight:500;font-size:14px}.srow small{display:block;color:var(--mut);font-size:12px;margin-top:2px}
@@ -2746,6 +2874,7 @@ button{font:inherit;color:inherit}
 .seg.hold.oneline{flex-wrap:nowrap}.seg.hold.oneline button{flex:1 1 0;padding:8px 4px}
 .seg.hold button:hover{background:color-mix(in srgb,var(--mut) 18%,transparent);color:var(--fg)}
 .optrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid var(--line)}.optrow:first-of-type{border-top:0}.optrow b{display:block;font-weight:500;font-size:14px}
+.mcol .optrow{border-top:0}
 .optrow .seg{margin-top:0;padding:2px;border-radius:999px;flex:none}
 .optrow .seg button{min-height:0;flex:none;padding:5px 12px;line-height:17px;border-radius:999px;white-space:nowrap}.optrow .seg button.on{background:var(--heat)}
 .optrow .seg button:hover:not(.on){background:color-mix(in srgb,var(--mut) 18%,transparent);color:var(--fg)}

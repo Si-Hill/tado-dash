@@ -14,13 +14,70 @@
   "options": {
     "step": {
       "init": {
+        "title": "Tado Dash",
+        "description": "Rooms you add here appear on the Non-Tado tab.",
+        "menu_options": {
+          "sidebar": "Sidebar",
+          "add_room": "Add a room that isn't on Tado",
+          "edit_room": "Change a room",
+          "remove_room": "Remove a room"
+        }
+      },
+      "sidebar": {
         "title": "Sidebar",
         "data": {
           "sidebar_title": "Sidebar title",
           "sidebar_icon": "Sidebar icon",
           "require_admin": "Only show to administrators"
         }
+      },
+      "add_room": {
+        "title": "Add a room",
+        "description": "Pick the radiator valve or thermostat, and any sensors the room has. Only the heating device is required.",
+        "data": {
+          "name": "Room name",
+          "climate": "Radiator valve or thermostat",
+          "temp_sensor": "External temperature sensor",
+          "temp_override": "Use the external sensor instead of the valve's own temperature",
+          "humidity_sensor": "Humidity sensor",
+          "window_sensor": "Window or door sensor",
+          "battery_sensor": "Battery sensor",
+          "valve_sensor": "Valve position (how far open)",
+          "offset_sensor": "Temperature offset (calibration)",
+          "area": "Area (to place it on a floor)"
+        }
+      },
+      "edit_room": {
+        "title": "Change a room",
+        "data": {
+          "room": "Room"
+        }
+      },
+      "edit_room_form": {
+        "title": "Change a room",
+        "data": {
+          "name": "Room name",
+          "climate": "Radiator valve or thermostat",
+          "temp_sensor": "External temperature sensor",
+          "temp_override": "Use the external sensor instead of the valve's own temperature",
+          "humidity_sensor": "Humidity sensor",
+          "window_sensor": "Window or door sensor",
+          "battery_sensor": "Battery sensor",
+          "valve_sensor": "Valve position (how far open)",
+          "offset_sensor": "Temperature offset (calibration)",
+          "area": "Area (to place it on a floor)"
+        }
+      },
+      "remove_room": {
+        "title": "Remove rooms",
+        "description": "This only removes them from Tado Dash. The devices are not touched.",
+        "data": {
+          "room": "Rooms to remove"
+        }
       }
+    },
+    "abort": {
+      "room_missing": "That room no longer exists."
     }
   }
 }

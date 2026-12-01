@@ -11,7 +11,9 @@ from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import floor_registry as fr
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.tado_dash.config_flow import clean_room
 from custom_components.tado_dash.const import (
+    CONF_CUSTOM_ROOMS,
     CONF_SIDEBAR_TITLE,
     DOMAIN,
     PANEL_URL_PATH,
@@ -59,10 +61,19 @@ async def test_flow_single_instance(hass: HomeAssistant) -> None:
     assert result["type"] is FlowResultType.ABORT
 
 
+async def _menu(hass: HomeAssistant, entry, step: str):
+    """Open the options flow and choose a step from its menu."""
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["type"] is FlowResultType.MENU
+    return await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": step}
+    )
+
+
 async def test_options_flow(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(domain=DOMAIN, data={})
     entry.add_to_hass(hass)
-    result = await hass.config_entries.options.async_init(entry.entry_id)
+    result = await _menu(hass, entry, "sidebar")
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
@@ -70,6 +81,72 @@ async def test_options_flow(hass: HomeAssistant) -> None:
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert entry.options[CONF_SIDEBAR_TITLE] == "Heating"
+
+
+async def test_menu_only_offers_edit_and_remove_when_there_are_rooms(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["menu_options"] == ["sidebar", "add_room"]
+    hass.config_entries.async_update_entry(
+        entry, options={CONF_CUSTOM_ROOMS: [{"id": "a1", "name": "Study", "climate": "climate.study"}]}
+    )
+    result = await hass.config_entries.options.async_init(entry.entry_id)
+    assert result["menu_options"] == ["sidebar", "add_room", "edit_room", "remove_room"]
+
+
+async def test_add_room_keeps_the_other_options(hass: HomeAssistant) -> None:
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_SIDEBAR_TITLE: "Heating"})
+    entry.add_to_hass(hass)
+    result = await _menu(hass, entry, "add_room")
+    assert result["type"] is FlowResultType.FORM
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            "name": "Spare room",
+            "climate": "climate.sonoff_spare",
+            "temp_sensor": "sensor.spare_temp",
+            "temp_override": True,
+            "humidity_sensor": "",
+        },
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert entry.options[CONF_SIDEBAR_TITLE] == "Heating"
+    (room,) = entry.options[CONF_CUSTOM_ROOMS]
+    assert room["name"] == "Spare room"
+    assert room["climate"] == "climate.sonoff_spare"
+    assert room["temp_override"] is True
+    assert "humidity_sensor" not in room  # an empty field is not stored
+    assert room["id"]
+
+
+async def test_sensor_override_needs_a_sensor() -> None:
+    room = clean_room({"name": "Study", "climate": "climate.study", "temp_override": True}, "x")
+    assert room["temp_override"] is False
+
+
+async def test_edit_and_remove_room(hass: HomeAssistant) -> None:
+    rooms = [
+        {"id": "a1", "name": "Study", "climate": "climate.study"},
+        {"id": "b2", "name": "Garage", "climate": "climate.garage"},
+    ]
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_CUSTOM_ROOMS: rooms})
+    entry.add_to_hass(hass)
+
+    result = await _menu(hass, entry, "edit_room")
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"room": "a1"})
+    assert result["step_id"] == "edit_room_form"
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"name": "Office", "climate": "climate.study"}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert [r["name"] for r in entry.options[CONF_CUSTOM_ROOMS]] == ["Office", "Garage"]
+    assert entry.options[CONF_CUSTOM_ROOMS][0]["id"] == "a1"
+
+    result = await _menu(hass, entry, "remove_room")
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"room": ["b2"]})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert [r["id"] for r in entry.options[CONF_CUSTOM_ROOMS]] == ["a1"]
 
 
 async def test_setup_registers_and_unload_removes_panel(hass: HomeAssistant) -> None:
@@ -117,6 +194,7 @@ async def test_ws_map_returns_rooms(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
     assert sent["id"] == 7
     assert "dash_version" in sent["result"]
+    assert sent["result"]["custom_rooms"] == []
     assert "tado_ce_version" in sent["result"]  # empty here: Tado CE isn't installed in the test setup
     (home,) = sent["result"]["homes"]
     assert home["zones"]["9"]["entities"]["climate"] == "climate.lounge_2"
@@ -135,3 +213,16 @@ async def test_ws_version_reports_the_served_version(hass: HomeAssistant) -> Non
 
     ws_version(hass, Conn(), {"id": 3, "type": "tado_dash/version"})
     assert sent == {"id": 3, "result": {"version": "9.9.9"}}
+
+
+async def test_ws_map_returns_the_custom_rooms(hass: HomeAssistant) -> None:
+    room = {"id": "a1", "name": "Study", "climate": "climate.study", "temp_sensor": "sensor.study_temp"}
+    MockConfigEntry(domain=DOMAIN, data={}, options={CONF_CUSTOM_ROOMS: [room]}).add_to_hass(hass)
+    sent = {}
+
+    class Conn:
+        def send_result(self, msg_id, result):
+            sent["result"] = result
+
+    ws_map(hass, Conn(), {"id": 1, "type": "tado_dash/map"})
+    assert sent["result"]["custom_rooms"] == [room]

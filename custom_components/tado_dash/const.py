@@ -17,3 +17,18 @@ CONF_REQUIRE_ADMIN = "require_admin"
 DEFAULT_SIDEBAR_TITLE = "Tado Dash"
 DEFAULT_SIDEBAR_ICON = "mdi:radiator"
 DEFAULT_REQUIRE_ADMIN = False
+
+# Rooms that Tado CE does not run (another make of radiator valve, say), kept in the options of the one config entry.
+CONF_CUSTOM_ROOMS = "custom_rooms"
+ROOM_FIELDS = (
+    "name",
+    "climate",
+    "temp_sensor",
+    "temp_override",
+    "humidity_sensor",
+    "window_sensor",
+    "battery_sensor",
+    "valve_sensor",
+    "offset_sensor",
+    "area",
+)
