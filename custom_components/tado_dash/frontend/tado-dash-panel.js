@@ -997,7 +997,7 @@ class TadoDashPanel extends HTMLElement {
       temp, ownTemp: own, extTemp: ext, usingExt: !!r.temp_override && ext != null, target, shownTarget: pend ? pend.t : target,
       humidity: r.humidity_sensor ? this._n(r.humidity_sensor) : num(a.current_humidity), off, unavailable, window, heating, status, label,
       step: num(a.target_temp_step) || 0.5, min: num(a.min_temp) ?? 5, max: num(a.max_temp) ?? 30,
-      offset: r.offset_sensor ? this._n(r.offset_sensor) : null, hasOffset: !!r.offset_sensor,
+      offset: r.offset_sensor ? this._n(r.offset_sensor) : null, hasOffset: !!r.offset_sensor, offsetId: r.offset_sensor || null,
       valve, power: valve, valveEst, scheduleEnts: r.schedule_entities || {},
       battery: batt && !["unknown", "unavailable"].includes(batt.state) ? batt.state : null,
       modes: a.hvac_modes || [], ents: { temp: r.temp_sensor || null, target: null, humidity: r.humidity_sensor || null },
@@ -1110,7 +1110,15 @@ class TadoDashPanel extends HTMLElement {
     return `<div class="card"><div class="cardhead"><h3>Schedule</h3></div>${axis}${week}${legend}<p class="hint">${note}</p></div>`;
   }
 
+  // How far a valve's reading has been shifted, as a step line around zero. Nothing is drawn when there are no readings.
+  _offsetPanel(pts) {
+    if (!pts.length) return null;
+    const m = Math.max(1, ...pts.map((p) => Math.abs(p[1])));
+    return { title: "TRV offset (°C)", height: 130, unit: "°C", fixed: [-m, m], series: [{ name: "Offset", pts, color: "var(--warn)", step: true, w: 2.4 }], bands: [] };
+  }
+
   _fillCustomChart(z, id, t, g) {
+    const draw = (off) => {
     const host = this.shadowRoot.getElementById(id);
     if (!host || this._zone !== z.id) return;
     host.innerHTML = this._chartSVG(id, { hours: 24, panels: [{
@@ -1120,32 +1128,41 @@ class TadoDashPanel extends HTMLElement {
         { name: "Target", pts: g, color: "var(--ok)", step: true, clip: true, dash: "6 4", w: 2 },
       ],
       bands: [],
-    }] });
+    }, ...(this._offsetPanel(off) ? [this._offsetPanel(off)] : [])] });
     this._bindCharts();
+    };
+    if (z.offsetId) this._history([z.offsetId], 24).then((d) => draw(d[z.offsetId] || []));
+    else draw([]);
   }
 
   // The valve's own readings are attributes of its climate entity (not a sensor), so the chart is drawn from the attributes
   // Home Assistant recorded: the room temperature, and the target.
+  // An entity's recorded history with its attributes, as [time, attributes] (cached a few minutes). Climate readings such as the
+  // room temperature, the target and Tado CE's offset are attributes, which the plain history leaves out.
+  async _attrRows(id, hours) {
+    const key = `attr:${hours}:${id}`, hit = this._hist[key];
+    if (hit && Date.now() - hit.at < 4 * MIN) return hit.rows;
+    const end = new Date(), start = new Date(end - hours * HOUR);
+    let rows = [];
+    try {
+      const res = await this._hass.callWS({ type: "history/history_during_period", start_time: start.toISOString(), end_time: end.toISOString(),
+        entity_ids: [id], minimal_response: false, no_attributes: false, significant_changes_only: false });
+      rows = (res[id] || []).map((p) => {
+        const lu = p.lu ?? p.last_updated ?? p.lc;
+        return [typeof lu === "number" ? lu * 1000 : Date.parse(lu), p.a || p.attributes || {}];
+      }).filter((p) => Number.isFinite(p[0]));
+    } catch (e) { /* history is optional */ }
+    this._hist[key] = { at: Date.now(), rows };
+    return rows;
+  }
+
   async _customHistory(hours) {
     const out = {};
     for (const r of this._map?.custom_rooms || []) {
       if (!r.climate) continue;
-      const key = `attr:${hours}:${r.climate}`, hit = this._hist[key];
-      let rows = hit && Date.now() - hit.at < 4 * MIN ? hit.rows : null;
-      if (!rows) {
-        const end = new Date(), start = new Date(end - hours * HOUR);
-        try {
-          const res = await this._hass.callWS({ type: "history/history_during_period", start_time: start.toISOString(), end_time: end.toISOString(),
-            entity_ids: [r.climate], minimal_response: false, no_attributes: false, significant_changes_only: false });
-          rows = (res[r.climate] || []).map((p) => {
-            const lu = p.lu ?? p.last_updated ?? p.lc, t = typeof lu === "number" ? lu * 1000 : Date.parse(lu), a = p.a || p.attributes || {};
-            return [t, num(a.current_temperature), num(a.temperature)];
-          }).filter((p) => Number.isFinite(p[0]));
-        } catch (e) { rows = []; }
-        this._hist[key] = { at: Date.now(), rows };
-      }
-      out[`c_${r.id}:t`] = rows.filter((p) => p[1] != null).map((p) => [p[0], p[1]]);
-      out[`c_${r.id}:g`] = rows.filter((p) => p[2] != null).map((p) => [p[0], p[2]]);
+      const rows = await this._attrRows(r.climate, hours);
+      out[`c_${r.id}:t`] = rows.filter(([, a]) => num(a.current_temperature) != null).map(([t, a]) => [t, num(a.current_temperature)]);
+      out[`c_${r.id}:g`] = rows.filter(([, a]) => num(a.temperature) != null).map(([t, a]) => [t, num(a.temperature)]);
     }
     return out;
   }
@@ -2252,10 +2269,14 @@ class TadoDashPanel extends HTMLElement {
   }
 
   _deferRoomChart(p, id) {
-    this._history(this._tempIds(p), 24).then((d) => {
+    // Tado CE reports the offset applied to the valve as an attribute of the room's climate entity.
+    const offset = p.type === "heating" && num(p.attrs.offset_celsius) != null
+      ? this._attrRows(p.main, 24).then((rows) => rows.filter(([, a]) => num(a.offset_celsius) != null).map(([t, a]) => [t, num(a.offset_celsius)])) : Promise.resolve([]);
+    Promise.all([this._history(this._tempIds(p), 24), offset]).then(([d, off]) => {
       if (this._zone !== p.id) return;
       const host = this.shadowRoot.getElementById(id);
-      if (host) { host.innerHTML = this._chartSVG(id, { hours: 24, panels: [this._tempPanel(p, d, 300)] }); this._bindCharts(); }
+      const op = this._offsetPanel(off);
+      if (host) { host.innerHTML = this._chartSVG(id, { hours: 24, panels: [this._tempPanel(p, d, 300), ...(op ? [op] : [])] }); this._bindCharts(); }
     });
     return "";
   }
