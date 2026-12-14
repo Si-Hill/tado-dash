@@ -489,7 +489,7 @@ class TadoDashPanel extends HTMLElement {
     this._onKey = (e) => { if (e.key === "Escape" && (this._settingsOpen || this._pollOpen)) { this._settingsOpen = this._pollOpen = false; this._render(); } };
     this._drag = null;
     this._onPopState = (e) => this._onPop(e);
-    this._onVisible = () => { if (!document.hidden) { this._checkVersion(); if (this._tab === "rooms") this._refreshCustom(); } };
+    this._onVisible = () => { if (!document.hidden) { if (this._mapError) this._loadMap(); this._checkVersion(); if (this._tab === "rooms") this._refreshCustom(); } };
     this.shadowRoot.addEventListener("click", (e) => this._onClick(e));
     this.shadowRoot.addEventListener("change", (e) => this._onChange(e));
     this.shadowRoot.addEventListener("dragstart", (e) => this._onDragStart(e));
@@ -707,6 +707,7 @@ class TadoDashPanel extends HTMLElement {
   }
   disconnectedCallback() {
     clearInterval(this._timer);
+    clearTimeout(this._retry);
     window.removeEventListener("keydown", this._onKey);
     window.removeEventListener("popstate", this._onPopState);
     document.removeEventListener("visibilitychange", this._onVisible);
@@ -714,13 +715,34 @@ class TadoDashPanel extends HTMLElement {
     this._roStats?.disconnect();
   }
 
+  // Home Assistant's connection errors are plain objects ({code, message}) or a bare number, not Error instances.
+  _errText(err) {
+    if (typeof err === "number") return err === 3 ? "The connection to Home Assistant was lost." : `Home Assistant returned error ${err}.`;
+    if (typeof err === "string") return err;
+    if (err?.message) return String(err.message);
+    try { return err?.code ? `Home Assistant returned “${err.code}”.` : JSON.stringify(err); } catch (e) { return "Unknown error."; }
+  }
+
   async _init() {
     this._render();
+    await this._loadMap();
+  }
+
+  // Reads Tado CE's rooms. If that fails (Home Assistant restarting, the connection dropped while the tab slept) it is tried again
+  // shortly, when the tab is returned to, and from the Try again button, instead of leaving the error up for ever.
+  async _loadMap() {
+    clearTimeout(this._retry);
     try {
       this._map = await this._hass.callWS({ type: "tado_dash/map" });
+      this._mapError = null;
     } catch (err) {
-      this._mapError = err?.message || String(err);
+      this._mapError = this._errText(err);
+      this._retryDelay = Math.min((this._retryDelay || 2000) * 2, 30000);
+      this._retry = setTimeout(() => this._loadMap(), this._retryDelay);
+      this._render();
+      return;
     }
+    this._retryDelay = 0;
     this._latest = this._map?.dash_version || "";
     const home = this._map?.homes?.[0];
     this._home = home || null;
@@ -827,7 +849,12 @@ class TadoDashPanel extends HTMLElement {
     else if (heating) { status = "heating"; label = "Heating"; }
     else if (preheat) { status = "preheat"; label = "Preheat due"; }
     return {
-      id: z.id, ents: e, name: a.friendly_name || `Zone ${z.id}`, main: mainId, mainState: main, attrs: a, type,
+      // When the room's temperature or humidity comes from an external sensor, that sensor is the one to chart and total, as the card's
+      // figure already is. tadoTemp stays Tado's own reading, which the TRV card needs to work out the valve's offset.
+      id: z.id, tadoTemp: e.temp,
+      ents: { ...e, ...(a.temperature_source === "external" && a.external_temp_sensor ? { temp: a.external_temp_sensor } : {}),
+        ...(a.humidity_source === "external" && a.external_humidity_sensor ? { humidity: a.external_humidity_sensor } : {}) },
+      name: a.friendly_name || `Zone ${z.id}`, main: mainId, mainState: main, attrs: a, type,
       temp, target, shownTarget: pend ? pend.t : target, humidity: num(a.current_humidity) ?? this._n(e.humidity),
       busy, power, overlayType, boosting: !isAc && !!overlayType && target != null && target >= 25, off, unavailable, window, preheat, heating, status, label,
       step: num(a.target_temp_step) || (isAc ? 1 : 0.5), min: num(a.min_temp) ?? (isAc ? 16 : 5), max: num(a.max_temp) ?? (isAc ? 30 : 25),
@@ -853,6 +880,8 @@ class TadoDashPanel extends HTMLElement {
       // An external room sensor isn't a Tado CE entity, but the TRV cards show it.
       const ext = this._st(z.entities.climate || z.entities.ac_climate)?.attributes?.external_temp_sensor;
       if (ext) ids.push(ext);
+      const extHum = this._st(z.entities.climate || z.entities.ac_climate)?.attributes?.external_humidity_sensor;
+      if (extHum) ids.push(extHum);
     }
     for (const r of this._map?.custom_rooms || []) ids.push(r.climate, r.temp_sensor, r.humidity_sensor, r.window_sensor, r.battery_sensor, r.valve_sensor, r.offset_sensor, ...Object.values(r.schedule_entities || {}));
     ids.push(...Object.values(this._home.hub));
@@ -1117,8 +1146,17 @@ class TadoDashPanel extends HTMLElement {
     return { title: "TRV offset (°C)", height: 130, unit: "°C", fixed: [-m, m], series: [{ name: "Offset", pts, color: "var(--warn)", step: true, w: 2.4 }], bands: [] };
   }
 
+  // A room's humidity as a panel under its temperature chart, or null when there is no history.
+  _humPanel(pts) {
+    return pts?.length ? { title: "Humidity (%)", height: 110, unit: "%", fixed: [20, 80], band2: [40, 60], band2Label: "Comfortable 40–60%",
+      series: [{ name: "Humidity", pts, color: "var(--hum)", w: 2.4 }] } : null;
+  }
+
   _fillCustomChart(z, id, t, g) {
-    const draw = (off) => {
+    // The room's humidity sensor, else the humidity the valve itself reports.
+    const hum = z.ents.humidity ? this._history([z.ents.humidity], 24).then((d) => d[z.ents.humidity] || [])
+      : this._attrRows(z.main, 24).then((rows) => rows.filter(([, a]) => num(a.current_humidity) != null).map(([t, a]) => [t, num(a.current_humidity)]));
+    const draw = (off, hp) => {
     const host = this.shadowRoot.getElementById(id);
     if (!host || this._zone !== z.id) return;
     host.innerHTML = this._chartSVG(id, { hours: 24, panels: [{
@@ -1128,11 +1166,11 @@ class TadoDashPanel extends HTMLElement {
         { name: "Target", pts: g, color: "var(--ok)", step: true, clip: true, dash: "6 4", w: 2 },
       ],
       bands: [],
-    }, ...(this._offsetPanel(off) ? [this._offsetPanel(off)] : [])] });
+    }, ...[this._humPanel(hp), this._offsetPanel(off)].filter(Boolean)] });
     this._bindCharts();
     };
-    if (z.offsetId) this._history([z.offsetId], 24).then((d) => draw(d[z.offsetId] || []));
-    else draw([]);
+    const offs = z.offsetId ? this._history([z.offsetId], 24).then((d) => d[z.offsetId] || []) : Promise.resolve([]);
+    Promise.all([offs, hum]).then(([off, hp]) => draw(off, hp));
   }
 
   // The valve's own readings are attributes of its climate entity (not a sensor), so the chart is drawn from the attributes
@@ -1351,6 +1389,7 @@ class TadoDashPanel extends HTMLElement {
       case "hold": if (zone) this._hold(zone, v); return;
       case "acmode": if (zone) this._call("climate", "set_hvac_mode", { entity_id: zone.main, hvac_mode: v }); return;
       case "noop": return;
+      case "retry": this._retryDelay = 0; this._loadMap(); return;
       case "cmode": if (zone) this._customMode(zone, v === "on"); return;
       case "cmodeset": if (zone) this._call("climate", "set_hvac_mode", { entity_id: zone.main, hvac_mode: v }); return;
       case "cpreset": if (zone) this._call("climate", "set_preset_mode", { entity_id: zone.main, preset_mode: v }); return;
@@ -1447,7 +1486,7 @@ class TadoDashPanel extends HTMLElement {
     try {
     const room = this._zone && this._zoneById(this._zone);
     let body;
-    if (this._mapError) body = this._empty("alert-circle-outline", "Couldn't read Tado CE", esc(this._mapError));
+    if (this._mapError) body = this._empty("alert-circle-outline", "Couldn't read Tado CE", `${esc(this._mapError)}<br><br><button class="link" data-a="retry">Try again</button>`);
     else if (!this._map) body = this._empty("timer-sand", "Loading…", "");
     else if (!this._zones.length) body = this._empty("radiator-off", "No Tado CE rooms found",
       "Tado Dash reads the entities Tado CE creates. Make sure Tado CE is set up and has finished its first sync.");
@@ -1908,7 +1947,7 @@ class TadoDashPanel extends HTMLElement {
     const pct = z.power == null ? null : Math.max(0, Math.min(100, z.power));
     // Tado's reported temperature has the device offset applied (Tado CE's Offset Sync works out
     // the raw reading as reported minus offset), so take the offset off to get the valve's own.
-    const reported = this._n(e.temp) ?? (a.temperature_source !== "external" ? z.temp : null);
+    const reported = this._n(z.tadoTemp) ?? (a.temperature_source !== "external" ? z.temp : null);
     const offset = num(a.offset_celsius);
     const raw = reported != null ? reported - (offset ?? 0) : null;
     const extId = a.external_temp_sensor;
@@ -2275,8 +2314,8 @@ class TadoDashPanel extends HTMLElement {
     Promise.all([this._history(this._tempIds(p), 24), offset]).then(([d, off]) => {
       if (this._zone !== p.id) return;
       const host = this.shadowRoot.getElementById(id);
-      const op = this._offsetPanel(off);
-      if (host) { host.innerHTML = this._chartSVG(id, { hours: 24, panels: [this._tempPanel(p, d, 300), ...(op ? [op] : [])] }); this._bindCharts(); }
+      const extra = [this._humPanel(d[p.ents.humidity]), this._offsetPanel(off)].filter(Boolean);
+      if (host) { host.innerHTML = this._chartSVG(id, { hours: 24, panels: [this._tempPanel(p, d, 300), ...extra] }); this._bindCharts(); }
     });
     return "";
   }
@@ -2335,8 +2374,8 @@ class TadoDashPanel extends HTMLElement {
     const panels = [this._tempPanel(z, d)];
     if (outId && d[outId]?.length) panels.push({ title: "Outside temperature (°C)", height: 100, unit: "°C",
       series: [{ name: "Outside", pts: d[outId], color: "var(--out)", w: 2.4 }] });
-    if (d[z.ents.humidity]?.length) panels.push({ title: "Humidity (%)", height: 110, unit: "%", fixed: [20, 80], band2: [40, 60], band2Label: "Comfortable 40–60%",
-      series: [{ name: "Humidity", pts: d[z.ents.humidity], color: "var(--hum)", w: 2.4 }] });
+    const hp = this._humPanel(d[z.ents.humidity]);
+    if (hp) panels.push(hp);
     const stats = this._stats(z, d);
     const legend = [["var(--cold)", "Temperature"], ["var(--ok)", z.pair ? "Heating target" : "Target"], ...(z.pair ? [[COLD, "AC target"]] : []),
       [z.ac ? COLD : HEAT, `${z.ac ? "AC on" : "Heating"} (right scale, %)`], ...(z.pair ? [[COLD, "AC on"]] : []), ["var(--out)", "Outside"], ["var(--hum)", "Humidity"]]
