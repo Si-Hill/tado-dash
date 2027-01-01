@@ -20,7 +20,12 @@ from custom_components.tado_dash.const import (
     DOMAIN,
     PANEL_URL_PATH,
 )
-from custom_components.tado_dash.websocket_api import find_schedule_entities, ws_map, ws_version
+from custom_components.tado_dash.websocket_api import (
+    async_register,
+    find_schedule_entities,
+    ws_map,
+    ws_version,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -276,6 +281,50 @@ async def test_ws_map_reports_a_failure_instead_of_leaving_the_panel_waiting(has
     assert "result" not in sent
     assert sent["error"] == (3, "map_failed", "RuntimeError: boom")
     assert "Could not build the Tado CE room map" in caplog.text
+
+
+async def test_ws_map_takes_the_device_area_and_skips_disabled_entities(hass: HomeAssistant) -> None:
+    registry = er.async_get(hass)
+    ce = _tado_ce_entry()
+    ce.add_to_hass(hass)
+    area = ar.async_get(hass).async_create("Study")
+    devices = dr.async_get(hass)
+    device = devices.async_get_or_create(config_entry_id=ce.entry_id, identifiers={("tado_ce", "zone_4")})
+    devices.async_update_device(device.id, area_id=area.id)
+    registry.async_get_or_create(
+        "climate", "tado_ce", "tado_ce_123_zone_4_climate",
+        suggested_object_id="study", config_entry=ce, device_id=device.id,
+    )
+    registry.async_get_or_create(
+        "sensor", "tado_ce", "tado_ce_123_zone_4_temp",
+        suggested_object_id="study_temp", config_entry=ce, disabled_by=er.RegistryEntryDisabler.USER,
+    )
+    sent = {}
+
+    class Conn:
+        def send_result(self, msg_id, result):
+            sent["result"] = result
+
+    ws_map(hass, Conn(), {"id": 1, "type": "tado_dash/map"})
+    (home,) = sent["result"]["homes"]
+    assert home["zones"]["4"]["area"] == area.id  # the entity has no area of its own: the device's is used
+    assert "temp" not in home["zones"]["4"]["entities"]
+
+
+async def test_registers_both_websocket_commands(hass: HomeAssistant) -> None:
+    with patch("custom_components.tado_dash.websocket_api.websocket_api.async_register_command") as register:
+        async_register(hass)
+    assert [call.args[1] for call in register.call_args_list] == [ws_map, ws_version]
+
+
+async def test_changing_the_options_reloads_the_entry(hass: HomeAssistant) -> None:
+    from custom_components.tado_dash import _async_options_updated
+
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    with patch.object(hass.config_entries, "async_reload") as reload:
+        await _async_options_updated(hass, entry)
+    reload.assert_awaited_once_with(entry.entry_id)
 
 
 async def test_demand_estimate_is_stored_only_when_on() -> None:

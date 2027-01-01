@@ -54,6 +54,36 @@ Tado Dash isn't in the Marketplace's default catalogue yet, so add it from its G
 
 If setup didn't open by itself after installing, go to **Settings → Devices & services → Add integration → Tado Dash**, then confirm. A **Tado** item appears in the sidebar. Use the cog on the integration to change the sidebar title or icon, or to limit it to administrators.
 
+## Settings
+
+Open **Settings → Devices & services → Tado Dash** and select the cog. Adding Tado Dash itself asks for nothing; these are all changed afterwards.
+
+**Sidebar**
+
+| Option | What it does | Default |
+| --- | --- | --- |
+| Sidebar title | The name shown in the Home Assistant sidebar | Tado Dash |
+| Sidebar icon | The icon shown next to it | `mdi:radiator` |
+| Only show to administrators | Hides the sidebar item from everyone else | Off |
+
+**Rooms that aren't on Tado** (1.0.0 pre-release only): add a room with another make of radiator valve or thermostat, and it appears on the Rooms and TRV's tabs and on the boiler card. **Change a room** and **Remove a room** appear once there is one. Removing a room only takes it out of Tado Dash.
+
+| Field | What it does |
+| --- | --- |
+| Room name | What the room is called in Tado Dash (required) |
+| Radiator valve or thermostat | The `climate` entity that heats the room (required). Tado CE's own rooms are not listed |
+| External temperature sensor | A separate thermometer, shown alongside the valve's own reading |
+| Use the external sensor instead | Shows and charts the external sensor as the room temperature. It does not change how the valve heats |
+| Humidity sensor | The room's humidity. Without it, the valve's own humidity is used if it reports one |
+| Window or door sensor | Marks the room as having a window open while the sensor is on |
+| Battery sensor | The battery level of the valve or thermostat |
+| Valve position | A sensor or number giving how far the valve is open, as a percentage |
+| Estimate the valve demand | For valves with no position: an estimate from how far the room is below its target, marked with ~ |
+| Temperature offset | The calibration applied to the valve's temperature |
+| Area | Groups the room on the floor that the area belongs to |
+
+The layout settings (which tabs show, card sizes, the order of rooms and floors) are changed in Tado Dash itself, with the **Settings** chip.
+
 ## Removing it
 
 1. Go to **Settings → Devices & services → Tado Dash**, open the **⋮** menu on the entry, and select **Delete**. The sidebar item goes away.
