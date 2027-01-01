@@ -765,6 +765,11 @@ class TadoDashPanel extends HTMLElement {
     }, () => { /* Home Assistant is restarting, or the page is older than this command */ });
   }
 
+  // Tado CE 5.0.0-beta.3 changed what the confidence score measures.
+  get _ceBacktests() {
+    const beta = /^5\.0\.0-beta\.(\d+)/.exec(this._ceVersion);
+    return beta ? +beta[1] >= 3 : this._ceMajor >= 5;
+  }
   get _ceMajor() { return parseInt(this._ceVersion, 10) || 0; }
 
   _st(id) { return id ? this._hass.states[id] : undefined; }
@@ -841,11 +846,16 @@ class TadoDashPanel extends HTMLElement {
     const isAc = type === "ac", action = isAc ? a.hvac_action : null;
     const heating = isAc ? action === "heating" : a.hvac_action === "heating" || (power ?? 0) > 0 || this._st(e.power)?.state === "on";
     const acNow = AC_ACTIONS[action];
+    // Early start: Tado is heating ahead of the next scheduled block (Tado CE 5.0.0-beta.3 and later), until the time it gives.
+    const early = this._st(e.early_start_active);
+    const earlyEnd = early?.state === "on" ? new Date(early.attributes?.end || NaN) : null;
+    const preheating = early?.state === "on" ? `Preheating${isNaN(earlyEnd) ? "" : ` until ${hhmm(earlyEnd)}`}` : "";
     let status = "idle", label = isAc && main?.state === "heat_cool" ? "Auto" : "Standby";
     if (unavailable) { status = "off"; label = "Unavailable"; }
     else if (off) { status = "off"; label = "Off"; }
     else if (window) { status = "window"; label = "Window open"; }
     else if (acNow) { status = action; label = acNow; }
+    else if (preheating) { status = heating ? "heating" : "preheat"; label = preheating; }
     else if (heating) { status = "heating"; label = "Heating"; }
     else if (preheat) { status = "preheat"; label = "Preheat due"; }
     return {
@@ -1947,7 +1957,9 @@ class TadoDashPanel extends HTMLElement {
     const pct = z.power == null ? null : Math.max(0, Math.min(100, z.power));
     // Tado's reported temperature has the device offset applied (Tado CE's Offset Sync works out
     // the raw reading as reported minus offset), so take the offset off to get the valve's own.
-    const reported = this._n(z.tadoTemp) ?? (a.temperature_source !== "external" ? z.temp : null);
+    // Tado CE's zone sensor can be set to show the external sensor, and then it says nothing about the valve.
+    const shadowed = this._st(z.tadoTemp)?.attributes?.data_source === "external";
+    const reported = (shadowed ? null : this._n(z.tadoTemp)) ?? (a.temperature_source !== "external" ? z.temp : null);
     const offset = num(a.offset_celsius);
     const raw = reported != null ? reported - (offset ?? 0) : null;
     const extId = a.external_temp_sensor;
@@ -2265,6 +2277,7 @@ class TadoDashPanel extends HTMLElement {
     const c = z.confidence;
     const rate = this._n(e.heating_rate), inertia = this._n(e.thermal_inertia), pre = this._n(e.preheat_time);
     const cycles = z.confAttrs.cycle_count;
+    const tooFew = c == null && this._ceBacktests && !!this._st(e.confidence); // the sensor is there, it just has no score yet
     const col = c == null ? "var(--mut)" : c >= 70 ? "var(--ok)" : c >= 40 ? "var(--warn)" : "var(--bad)";
     const ring = ringSVG(c, col);
     const rows = [
@@ -2273,8 +2286,8 @@ class TadoDashPanel extends HTMLElement {
       ["Preheat time", pre != null ? `${f0(pre)} min` : "–", "Learned lead time for the next target"],
     ].map(([l, v, d]) => `<div class="kv"><span>${l}<small>${d}</small></span><b>${v}</b></div>`).join("");
     return `<div class="card"><div class="cardhead"><h3>Confidence</h3><button class="link" data-a="tab" data-v="confidence">How it works</button></div>
-      <div class="learn">${ring}<div class="lt"><b>${c == null ? "Not available" : `${f0(c)}% confidence`}</b>
-        <small>${cycles != null ? `${cycles} heating cycle${cycles === 1 ? "" : "s"} analysed` : "Enable the Confidence sensor in Tado CE to see this"}</small></div></div>
+      <div class="learn">${ring}<div class="lt"><b>${c != null ? `${f0(c)}% confidence` : tooFew ? "Not enough heating runs yet" : "Not available"}</b>
+        <small>${cycles != null ? `${cycles} heating cycle${cycles === 1 ? "" : "s"} analysed` : tooFew ? "Tado CE needs 5 full heating runs to give a score" : "Enable the Confidence sensor in Tado CE to see this"}</small></div></div>
       ${rows}${adv.summary ? `<div class="note adv">${icon("clock-check-outline")}${esc(adv.summary)}</div>` : ""}</div>`;
   }
 
@@ -2707,13 +2720,23 @@ This uses roughly 2–8 Tado API calls for each room.`)) return;
       .map(([k, l, ic, tone]) => `<div class="card"><h3>${icon(ic)} ${l}</h3>${insRows(ha[k], ic, tone)}</div>`).join("");
     const open = !!this._explainOpen; // collapsed to a heading until you open it
     return `<div class="card explain entgroup ${open ? "" : "shut"}"><h3 role="button" tabindex="0" data-a="explain" aria-expanded="${open}">How the confidence score works${icon(open ? "chevron-up" : "chevron-down")}</h3>
-      ${open ? `<p>Tado CE watches every heating cycle in each room: how long the room takes to start responding, and how quickly it then warms. The confidence score says how far those learned numbers can be trusted for preheat estimates.</p>
-      <div class="two"><div><b>Up to 60% from experience</b><small>10% for each completed heating cycle, reaching the cap at 6 cycles.</small></div>
-      <div><b>Up to 40% from consistency</b><small>Awarded when cycles give similar heating-rate and inertia results. Very uneven cycles score nothing here.</small></div></div>
-      <p class="hint">A room stuck at 60% has plenty of cycles but inconsistent ones, often from open doors or windows, a changing outside temperature, or interrupted heating. Tado CE's docs suggest waiting for 70%+ before trusting preheat times.</p>` : ""}</div>
+      ${open ? this._confidenceHelp() : ""}</div>
       <div class="lgrid">${rows}</div>
       ${hub.val("home_insights") != null ? `<h2 class="sect">Home insights${ha.top_priority ? ` <span class="pill ${/crit|high/i.test(ha.top_priority) ? "heating" : "preheat"}">${esc(ha.top_priority)}</span>` : ""}</h2>
         ${ha.summary ? `<div class="card"><p class="sumtxt">${esc(ha.summary)}</p></div>` : ""}${lists}` : ""}`;
+  }
+
+  _confidenceHelp() {
+    const intro = "Tado CE watches every heating cycle in each room: how long the room takes to start responding, and how quickly it then warms.";
+    const box = (title, text) => `<div><b>${title}</b><small>${text}</small></div>`;
+    const [says, boxes, hint] = this._ceBacktests
+      ? ["The confidence score says how close the preheat estimates have been: each recent heating run is predicted from the room's other runs, and compared with how long it really took.",
+        box("Needs 5 full heating runs", "Short top-ups of a fraction of a degree don't count. Until then there is no score.") + box("100% is a perfect match", "Tado CE expects most rooms to score around 55 to 80%."),
+        "A lower score means the room's heating runs vary a lot, often from open doors or windows, a changing outside temperature, or interrupted heating."]
+      : ["The confidence score says how far those learned numbers can be trusted for preheat estimates.",
+        box("Up to 60% from experience", "10% for each completed heating cycle, reaching the cap at 6 cycles.") + box("Up to 40% from consistency", "Awarded when cycles give similar heating-rate and inertia results. Very uneven cycles score nothing here."),
+        "A room stuck at 60% has plenty of cycles but inconsistent ones, often from open doors or windows, a changing outside temperature, or interrupted heating. Tado CE's docs suggest waiting for 70%+ before trusting preheat times."];
+    return `<p>${intro} ${says}</p><div class="two">${boxes}</div><p class="hint">${hint}</p>`;
   }
 
   /* ----- system ----- */
