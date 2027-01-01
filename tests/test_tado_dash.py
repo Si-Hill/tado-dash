@@ -6,6 +6,7 @@ import pytest
 from homeassistant import config_entries
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -154,9 +155,26 @@ async def test_edit_and_remove_room(hass: HomeAssistant) -> None:
     assert [r["id"] for r in entry.options[CONF_CUSTOM_ROOMS]] == ["a1"]
 
 
+async def test_editing_a_room_that_has_gone_aborts(hass: HomeAssistant) -> None:
+    rooms = [{"id": "a1", "name": "Study", "climate": "climate.study"}]
+    entry = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_CUSTOM_ROOMS: rooms})
+    entry.add_to_hass(hass)
+    result = await _menu(hass, entry, "edit_room")
+    result = await hass.config_entries.options.async_configure(result["flow_id"], {"room": "a1"})
+    # Removed from somewhere else while the form was open.
+    hass.config_entries.async_update_entry(entry, options={CONF_CUSTOM_ROOMS: []})
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"name": "Office", "climate": "climate.study"}
+    )
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "room_missing"
+    assert entry.options[CONF_CUSTOM_ROOMS] == []
+
+
 async def test_setup_registers_and_unload_removes_panel(hass: HomeAssistant) -> None:
     entry = MockConfigEntry(domain=DOMAIN, data={}, options={CONF_SIDEBAR_TITLE: "Heating"})
     entry.add_to_hass(hass)
+    _tado_ce_entry().add_to_hass(hass)
     hass.http = type("H", (), {"async_register_static_paths": lambda self, p: _noop()})()
     with (
         patch("custom_components.tado_dash.async_register_built_in_panel") as register,
@@ -172,6 +190,15 @@ async def test_setup_registers_and_unload_removes_panel(hass: HomeAssistant) -> 
         assert kwargs["config"]["_panel_custom"]["name"] == "tado-dash-panel"
         assert await async_unload_entry(hass, entry)
         remove.assert_called_once_with(hass, PANEL_URL_PATH)
+
+
+async def test_setup_waits_for_tado_ce(hass: HomeAssistant) -> None:
+    from custom_components.tado_dash import async_setup_entry
+
+    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry.add_to_hass(hass)
+    with pytest.raises(ConfigEntryNotReady):
+        await async_setup_entry(hass, entry)
 
 
 async def _noop() -> None:
@@ -231,6 +258,24 @@ async def test_ws_map_returns_the_custom_rooms(hass: HomeAssistant) -> None:
 
     ws_map(hass, Conn(), {"id": 1, "type": "tado_dash/map"})
     assert sent["result"]["custom_rooms"] == [{**room, "schedule_entities": {}}]  # none found: the valve is not in the registry
+
+
+async def test_ws_map_reports_a_failure_instead_of_leaving_the_panel_waiting(hass: HomeAssistant, caplog) -> None:
+    MockConfigEntry(domain=DOMAIN, data={}, options={CONF_CUSTOM_ROOMS: [{"id": "a1", "name": "Study", "climate": "climate.study"}]}).add_to_hass(hass)
+    sent = {}
+
+    class Conn:
+        def send_result(self, msg_id, result):
+            sent["result"] = result
+
+        def send_error(self, msg_id, code, message):
+            sent["error"] = (msg_id, code, message)
+
+    with patch("custom_components.tado_dash.websocket_api.find_schedule_entities", side_effect=RuntimeError("boom")):
+        ws_map(hass, Conn(), {"id": 3, "type": "tado_dash/map"})
+    assert "result" not in sent
+    assert sent["error"] == (3, "map_failed", "RuntimeError: boom")
+    assert "Could not build the Tado CE room map" in caplog.text
 
 
 async def test_demand_estimate_is_stored_only_when_on() -> None:

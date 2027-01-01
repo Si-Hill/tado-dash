@@ -54,6 +54,15 @@ Tado Dash isn't in the Marketplace's default catalogue yet, so add it from its G
 
 If setup didn't open by itself after installing, go to **Settings → Devices & services → Add integration → Tado Dash**, then confirm. A **Tado** item appears in the sidebar. Use the cog on the integration to change the sidebar title or icon, or to limit it to administrators.
 
+## Removing it
+
+1. Go to **Settings → Devices & services → Tado Dash**, open the **⋮** menu on the entry, and select **Delete**. The sidebar item goes away.
+2. To remove the files too, open **Settings → Marketplace**, select **Tado Dash**, then remove it from its **⋮** menu, and restart Home Assistant.
+
+Nothing else needs cleaning up: Tado Dash creates no entities or devices, and Tado CE is not touched. Your layout preferences stay in your Home Assistant user data and are used again if you reinstall.
+
+Tado Dash needs Tado CE. If Tado CE is removed, Tado Dash stops loading (its sidebar item disappears) until Tado CE is added again.
+
 ## How it finds your rooms
 
 Tado CE entity IDs vary between installs (`climate.lounge_2`, `sensor.lounge_temp`), so Tado Dash doesn't guess them. It reads Tado CE's stable unique IDs from the entity registry and groups them into rooms, so renaming entities doesn't break it. It's exposed to the panel as the `tado_dash/map` WebSocket command.

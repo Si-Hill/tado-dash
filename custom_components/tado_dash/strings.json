@@ -15,7 +15,7 @@
     "step": {
       "init": {
         "title": "Tado Dash",
-        "description": "Rooms you add here appear on the Non-Tado tab.",
+        "description": "Rooms you add here appear on the Rooms and TRV's tabs, and on the boiler card.",
         "menu_options": {
           "sidebar": "Sidebar",
           "add_room": "Add a room that isn't on Tado",
@@ -29,6 +29,11 @@
           "sidebar_title": "Sidebar title",
           "sidebar_icon": "Sidebar icon",
           "require_admin": "Only show to administrators"
+        },
+        "data_description": {
+          "sidebar_title": "The name shown in the Home Assistant sidebar.",
+          "sidebar_icon": "The icon shown next to it.",
+          "require_admin": "Hides the sidebar item from people who are not administrators."
         }
       },
       "add_room": {
@@ -46,6 +51,19 @@
           "demand_estimate": "Estimate the valve demand from the target and room temperature (if there is no valve position)",
           "offset_sensor": "Temperature offset (calibration)",
           "area": "Area (to place it on a floor)"
+        },
+        "data_description": {
+          "name": "What the room is called in Tado Dash.",
+          "climate": "The device that heats the room. Rooms already run by Tado CE are not listed.",
+          "temp_sensor": "A separate thermometer in the room, shown alongside the valve's own reading.",
+          "temp_override": "Shows and charts the external sensor as the room temperature. It does not change how the valve heats.",
+          "humidity_sensor": "Shows the room's humidity. Without it, the valve's own humidity is used if it reports one.",
+          "window_sensor": "Marks the room as having a window open while this sensor is on.",
+          "battery_sensor": "The battery level of the valve or thermostat.",
+          "valve_sensor": "A sensor or number that gives how far the valve is open, as a percentage.",
+          "demand_estimate": "An estimate from how far the room is below its target, marked with ~ because it is not a reading from the valve.",
+          "offset_sensor": "The calibration applied to the valve's temperature, shown on the room page.",
+          "area": "The room is grouped on the floor that this area belongs to."
         }
       },
       "edit_room": {
@@ -68,6 +86,19 @@
           "demand_estimate": "Estimate the valve demand from the target and room temperature (if there is no valve position)",
           "offset_sensor": "Temperature offset (calibration)",
           "area": "Area (to place it on a floor)"
+        },
+        "data_description": {
+          "name": "What the room is called in Tado Dash.",
+          "climate": "The device that heats the room. Rooms already run by Tado CE are not listed.",
+          "temp_sensor": "A separate thermometer in the room, shown alongside the valve's own reading.",
+          "temp_override": "Shows and charts the external sensor as the room temperature. It does not change how the valve heats.",
+          "humidity_sensor": "Shows the room's humidity. Without it, the valve's own humidity is used if it reports one.",
+          "window_sensor": "Marks the room as having a window open while this sensor is on.",
+          "battery_sensor": "The battery level of the valve or thermostat.",
+          "valve_sensor": "A sensor or number that gives how far the valve is open, as a percentage.",
+          "demand_estimate": "An estimate from how far the room is below its target, marked with ~ because it is not a reading from the valve.",
+          "offset_sensor": "The calibration applied to the valve's temperature, shown on the room page.",
+          "area": "The room is grouped on the floor that this area belongs to."
         }
       },
       "remove_room": {
@@ -80,6 +111,11 @@
     },
     "abort": {
       "room_missing": "That room no longer exists."
+    }
+  },
+  "exceptions": {
+    "tado_ce_missing": {
+      "message": "Tado CE isn't set up. Add the Tado CE integration and Tado Dash will start."
     }
   }
 }

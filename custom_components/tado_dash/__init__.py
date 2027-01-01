@@ -16,6 +16,7 @@ from homeassistant.components.frontend import (
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from . import websocket_api
 from .const import (
@@ -30,6 +31,7 @@ from .const import (
     PANEL_ELEMENT,
     PANEL_STATIC_URL,
     PANEL_URL_PATH,
+    TADO_CE_DOMAIN,
 )
 
 
@@ -44,6 +46,9 @@ def _read_version() -> str:
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Register the sidebar panel."""
+    # Everything shown comes from Tado CE. Home Assistant tries again later, so adding Tado CE back is enough.
+    if not hass.config_entries.async_entries(TADO_CE_DOMAIN):
+        raise ConfigEntryNotReady(translation_domain=DOMAIN, translation_key="tado_ce_missing")
     domain_data = hass.data.setdefault(DOMAIN, {})
     if not domain_data.get("static_registered"):
         await hass.http.async_register_static_paths(
