@@ -34,5 +34,12 @@ jobs:
           # Current Home Assistant needs 3.14; an older Python would quietly test against an older Home Assistant.
           python-version: "3.14"
       - run: pip install pytest-homeassistant-custom-component
+      # The test harness pins Home Assistant but not the libraries it patches, so install those at the versions that
+      # release of Home Assistant was built with (a newer habluetooth breaks the harness before any test runs).
+      - run: |
+          ha=$(pip show homeassistant | sed -n 's/^Version: //p')
+          curl -sSfL "https://raw.githubusercontent.com/home-assistant/core/$ha/homeassistant/package_constraints.txt" -o ha-constraints.txt
+          grep -E "^(habluetooth|bleak|bleak-retry-connector|bluetooth-adapters|bluetooth-auto-recovery|bluetooth-data-tools)==" ha-constraints.txt > bluetooth.txt
+          pip install -r bluetooth.txt
       - run: pip list | grep -i -E "^(homeassistant|pytest-homeassistant-custom-component) "
       - run: pytest -q tests --cov=custom_components.tado_dash --cov-report=term-missing
