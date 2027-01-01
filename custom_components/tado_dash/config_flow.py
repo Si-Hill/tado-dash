@@ -48,8 +48,7 @@ class TadoDashConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        if self._async_current_entries():
-            return self.async_abort(reason="single_instance_allowed")
+        # A second entry is already refused by "single_config_entry" in the manifest.
         if not self.hass.config_entries.async_entries(TADO_CE_DOMAIN):
             return self.async_abort(reason="tado_ce_missing")
         if user_input is not None:
